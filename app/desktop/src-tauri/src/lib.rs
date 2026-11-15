@@ -92,7 +92,7 @@ fn spawn_backend() {
     let mut cmd = Command::new(&python);
     cmd.arg(&server).stdin(Stdio::null());
     match OpenOptions::new().create(true).append(true).open(&log_path) {
-        Ok(log) => {
+        Ok(mut log) => {
             let _ = writeln!(
                 log,
                 "\n===== {} 拉起后端 =====",
