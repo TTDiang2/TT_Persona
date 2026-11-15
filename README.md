@@ -39,7 +39,7 @@
 ### 前置
 
 - Windows（macOS / Linux 也能跑，改一下 `start.sh` 里的路径）
-- NVIDIA 显卡，**8 GB 显存起步**（4B 模型 bf16 占 8.5 GB）
+- NVIDIA 显卡：**bf16 后端要 12 GB 显存**（实测 4B bf16 权重 8.5 GB，10 GB 卡紧凑、8 GB 卡放不下）；8 GB 卡走 GGUF 后端（见「关于 GGUF」）
 - Python 3.13、Node 20+
 
 ### 1. 建环境
@@ -56,11 +56,11 @@ D:/AI/LLM/venv/Scripts/python.exe -m pip install -U pip
 D:/AI/LLM/venv/Scripts/python.exe -m pip install torch torchvision \
     --index-url https://download.pytorch.org/whl/cu130
 
-D:/AI/LLM/venv/Scripts/python.exe -m pip install \
-    transformers accelerate pillow fastapi "uvicorn[standard]" sse-starlette
+D:/AI/LLM/venv/Scripts/python.exe -m pip install -r requirements.txt
 ```
 
-> `torchvision` 是必装项。这个模型是多模态架构，`AutoProcessor` 加载时依赖它。
+> `torch` 单独装是为了走 CUDA 索引；`requirements.txt` 里是其余依赖。
+> `torchvision` 是必装项，`AutoProcessor` 加载多模态模型时依赖它。
 
 ### 3. 下模型
 
@@ -95,7 +95,7 @@ start.bat
 | `start-web.bat` | 拉起后端（已在跑就跳过），打开浏览器 |
 | `start-desktop.bat` | 拉起后端、等它就绪，再启动桌面版 |
 
-两个都默认用 Qwen3.5-4B，Python 和模型路径写在文件开头，换环境改那几行即可。
+两个脚本只负责拉起后端；**模型路径、端口等都在 `%APPDATA%\TT_Persona\config.json` 里改**（首次启动后端会自动生成，界面右上角 ⚙ 也能改）。Python 和脚本路径写在该文件开头，换环境改那几行即可。
 
 > 这两个 `.bat` 用 GBK 编码（cmd 的原生代码页），GitHub 上预览会显示乱码，下载下来运行正常。
 
@@ -107,10 +107,16 @@ cd app && D:/AI/LLM/venv/Scripts/python.exe server.py
 
 浏览器会自动打开 http://127.0.0.1:8791 ，十几秒后顶部显示「就绪」。
 
-另开一个终端跑一次自检，五项 PASS 就说明环境通了：
+另开一个终端跑一次自检，九项 PASS 就说明环境通了：
 
 ```bash
 D:/AI/LLM/venv/Scripts/python.exe app/verify.py
+```
+
+只有环境要排查时，可以不起后端直接跑预检：
+
+```bash
+D:/AI/LLM/venv/Scripts/python.exe app/verify.py --pre
 ```
 
 想改前端就 `cd app/web && npm run dev`，走 5273 端口（带 API 代理）。改完记得 `npm run build`。
@@ -477,7 +483,7 @@ python neuron_steer.py chat --mix "evil:1.0,poetic:1.0" --alpha 0.7
 
 **改完前端页面照旧** —— 记得 `npm run build`；浏览器缓存就加个 `?v=2`。
 
-**显存吃紧** —— 4B bf16 要 8.5 GB。8 GB 卡可以换 `--dtype fp16`，或者走 GGUF + llama.cpp 的 control vector（粒度到层，见文末）。
+**显存吃紧** —— bf16 后端加载 4B 约需 10 GB 空闲显存（权重 8.5 GB）。`fp16` 与 bf16 同为 2 字节/参数，**换了不省显存**。8 GB 卡请走 GGUF 后端（见「关于 GGUF」），或在设置里清空其他占显存的程序后重试——加载失败时页面会给出显存预检的中文提示。
 
 ---
 
@@ -489,7 +495,7 @@ TT_Persona/
 ├── TUTORIAL.md              手把手：造一个人格
 ├── start-web.bat            一键：后端 + 浏览器
 ├── start-desktop.bat        一键：后端 + 桌面版
-├── neuron_steer.py          命令行版（chat / sweep / scan / trait / mix）
+├── neuron_steer.py          命令行版（chat / sweep / scan / trait，mix 是 chat 的 --mix 参数）
 ├── persona_demo.py          一次跑多个人格对照
 ├── gguf_meta.py             读 GGUF 元数据的小工具
 ├── pairs.json               默认对比提示词
@@ -500,9 +506,12 @@ TT_Persona/
 └── app/                     网页版
     ├── start.bat / start.sh 启动脚本
     ├── server.py            后端 API
-    ├── verify.py            端到端自检（五项）
+    ├── verify.py            端到端自检（九项，另附 --pre 环境预检）
     ├── tune_persona.py      逐层试人格，挑最合适的那层（命令行版）
-    ├── engine.py            模型加载 / 注入 / 扫描 / 建向量
+    ├── engine.py            bf16 引擎：模型加载 / 注入 / 扫描 / 建向量
+    ├── config.py            统一配置中心（%APPDATA%/TT_Persona/config.json）
+    ├── cvec_convert.py      人格 .pt → llama.cpp control vector GGUF
+    ├── gguf_backend.py      GGUF 旁路后端（llama-server 托管 + SSE 桥接）
     ├── data/personas.json   人格元数据
     ├── desktop/             Tauri 桌面外壳（自绘标题栏）
     └── web/                 前端（Vite + React + Tailwind + shadcn）
@@ -549,12 +558,29 @@ set TT_MODEL_DIR=D:/AI/LLM/models/Qwen3.6-35B-A3B
 
 ## 关于 GGUF
 
-手上有 GGUF 也能玩，粒度到**方向级**：
+GGUF 是**可选第二后端**：方向级人格可用，神经元与向量生产明确禁用。8 GB 显存卡和追求速度的用户走这条路（Q4_K_M 实测 4B 约 110–130 tok/s，bf16 是 15–17）。
 
-- llama.cpp 提供的是 layer 级 control vector
-- 量化后的 `down_proj` 列带有误差，剂量标定会偏
+**能做到 / 不能做到**（llama.cpp 不暴露逐层 hidden states 与 down_proj 输入，物理限制）：
 
-用 `llama-cvector-generator` 从对比提示词生成 `cvec.gguf`，再 `--control-vector-scaled` 加载，效果类似，粒度是层。
+| 能力 | GGUF | 说明 |
+|---|---|---|
+| 方向级人格注入 | ✅ | llama.cpp 原生 `--control-vector-scaled`，由本工具托管 llama-server |
+| 流式生成 / 组合人格 | ✅ | OpenAI 兼容接口桥接，前端 SSE 格式不变 |
+| 造向量 / 试层 | ❌ | 需要逐层激活采集。先在 bf16 后端做完，再切 GGUF |
+| 相关性 / 因果扫描、神经元注入 | ❌ | 无 down_proj 访问 API，界面会灰掉并给出说明 |
+
+**使用流程**：
+
+1. 设置里填 `gguf_path`（.gguf 文件）和 `llama_server_bin`（llama-server.exe 路径）→ 保存 → 重启后端。状态栏变成 GGUF 模式。
+2. 切换前先在 bf16 后端把人格建好；人格库每张方向卡有「转 GGUF」按钮，产出 `traits/<name>.cvec.gguf`。
+3. 对话时后端自动拉起 llama-server 并按当前注入参数加载控制向量。
+
+**剂量语义**：转换器把 bf16 侧实测的残差中位范数烘进向量文件，所以 GGUF 下的 α 和 bf16 的 α 是同一个相对剂量，跨后端可平移。量化模型上从 0.8 起步，1.2 以上崩坏趋势需自行重测。
+
+**两个边界**：
+
+- llama.cpp 的控制向量只能在启动时设置（没有热更新端点），所以**改人格或改 α 会在下次对话时重启 llama-server**（模型加载 5–30 秒，期间对话等待）。
+- 向量跟模型绑定：2560 维的人格不能灌进 4096 维的 GGUF 模型（转换器会拒绝并说明）。换量化版模型后人格需要在对应 bf16 版上重建再转换。
 
 ---
 
