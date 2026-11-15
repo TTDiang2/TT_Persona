@@ -1,0 +1,248 @@
+"""
+cvec_convert.py -- 人格向量 → llama.cpp control vector GGUF 转换器。
+
+GGUF 后端只消费向量：llama-server 用 `--control-vector-scaled 文件:强度` 注入，
+不接受神经元级干预（物理上没有 down_proj 访问 API），所以这里是唯一的向量通道。
+
+格式（对齐 llama.cpp common/common.cpp 的解析代码）：
+  - 张量名 `direction.{N}`，N 是 1-based 层号（1..n_layer，0 非法）
+  - F32、一维、n_embd 个元素；同一文件里所有方向长度一致
+  - 我们在 bf16 侧把向量加在 0-based 第 L 层 block 的输出上；
+    llama.cpp 的 build_cvec 也在 block il 输出后加 tensors[il]，
+    文件里 direction.{L+1} 落到 tensors[L] —— 所以直接写 direction.{L+1}
+
+剂量语义：文件里写的是 `单位向量 × 残差中位范数(L)`，
+于是 llama 侧的 strength 就等于 bf16 侧的 α（相对剂量，跨后端同义）。
+"""
+
+import struct
+import sys
+from pathlib import Path
+
+import torch
+
+T_U8, T_I8, T_U16, T_I16, T_U32, T_I32, T_F32, T_BOOL, T_STR, T_ARR, T_U64, T_I64, T_F64 = range(13)
+# 注意：这是 GGUF 元数据值类型枚举。张量类型用的是另一个枚举 ggml_type：
+GGML_TYPE_F32 = 0  # ggml.h: GGML_TYPE_F32 = 0（写成 6 会变成 Q5_0，被 llama.cpp 拒收）
+ALIGNMENT = 32
+
+
+# ---------------------------------------------------------------- GGUF 最小读写
+
+def _w_str(out, s):
+    b = s.encode("utf-8")
+    out.append(struct.pack("<Q", len(b)))
+    out.append(b)
+
+
+def _w_value(out, vtype, value):
+    out.append(struct.pack("<I", vtype))
+    if vtype == T_STR:
+        _w_str(out, value)
+    elif vtype == T_U32:
+        out.append(struct.pack("<I", value))
+    elif vtype == T_U64:
+        out.append(struct.pack("<Q", value))
+    elif vtype == T_F32:
+        out.append(struct.pack("<f", value))
+    else:
+        raise ValueError(f"不支持的 KV 类型 {vtype}")
+
+
+def read_header(path):
+    """读 GGUF 头：返回 (n_tensors, kv dict)。只扫 KV 区，不碰张量数据。"""
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            raise RuntimeError(f"{path} 不是 GGUF 文件")
+        version = struct.unpack("<I", f.read(4))[0]
+        n_tensors = struct.unpack("<Q", f.read(8))[0]
+        n_kv = struct.unpack("<Q", f.read(8))[0]
+        kv = {}
+
+        def r_str():
+            n = struct.unpack("<Q", f.read(8))[0]
+            return f.read(n).decode("utf-8", "replace")
+
+        def r_value(vtype):
+            if vtype == T_STR:
+                return r_str()
+            if vtype == T_ARR:
+                et = struct.unpack("<I", f.read(4))[0]
+                cnt = struct.unpack("<Q", f.read(8))[0]
+                if et == T_STR:
+                    return [r_str() for _ in range(cnt)]
+                fmt = {T_U8: "<B", T_I8: "<b", T_U16: "<H", T_I16: "<h", T_U32: "<I",
+                       T_I32: "<i", T_F32: "<f", T_BOOL: "<?", T_U64: "<Q",
+                       T_I64: "<q", T_F64: "<d"}[et]
+                sz = struct.calcsize(fmt)
+                return list(struct.unpack("<" + fmt[-1] * cnt, f.read(sz * cnt)))
+            fmt = {T_U8: "<B", T_I8: "<b", T_U16: "<H", T_I16: "<h", T_U32: "<I",
+                   T_I32: "<i", T_F32: "<f", T_BOOL: "<?", T_U64: "<Q",
+                   T_I64: "<q", T_F64: "<d"}[vtype]
+            return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+
+        for _ in range(n_kv):
+            key = r_str()
+            kv[key] = r_value(struct.unpack("<I", f.read(4))[0])
+    return version, n_tensors, kv
+
+
+def gguf_shape(path):
+    """取 GGUF 模型的 embedding_length / block_count（张量维度校验用）"""
+    _, _, kv = read_header(path)
+    arch = kv.get("general.architecture")
+    if not arch:
+        raise RuntimeError(f"{path} 缺少 general.architecture 元数据")
+    n_embd = kv.get(f"{arch}.embedding_length")
+    n_layer = kv.get(f"{arch}.block_count")
+    if not n_embd or not n_layer:
+        raise RuntimeError(f"{path} 缺少 {arch}.embedding_length / block_count")
+    return int(n_embd), int(n_layer)
+
+
+def write_control_vector_gguf(out_path, directions, n_embd):
+    """写出 control-vector GGUF。
+
+    directions: {layer_1based: torch.Tensor 或 np.ndarray(float32, [n_embd])}
+    """
+    for L, vec in directions.items():
+        if not (1 <= L):
+            raise ValueError(f"层号必须 ≥1（1-based），得到 {L}")
+        v = torch.as_tensor(vec, dtype=torch.float32).flatten()
+        if v.numel() != n_embd:
+            raise ValueError(f"direction.{L} 长度 {v.numel()} ≠ n_embd {n_embd}")
+
+    ordered = sorted(directions.items())
+    n_tensors = len(ordered)
+
+    # KV 区
+    kvs = [
+        ("general.architecture", T_STR, "control-vector"),
+        ("general.name", T_STR, Path(out_path).stem),
+        ("general.file_type", T_U32, 0),  # 0 = 全 F32
+        ("general.alignment", T_U32, ALIGNMENT),
+        ("tt_persora.direction_layers", T_STR,
+         ",".join(str(L) for L, _ in ordered)),
+    ]
+    kv_buf = []
+    for key, vt, val in kvs:
+        _w_str(kv_buf, key)
+        _w_value(kv_buf, vt, val)
+
+    # 张量信息区：名字、维度数、每维大小（ne[0] 最内维）、类型、数据偏移
+    infos = []
+    offset = 0
+    for L, vec in ordered:
+        name = f"direction.{L}".encode("utf-8")
+        info = struct.pack("<Q", len(name)) + name
+        info += struct.pack("<I", 1)                    # n_dims
+        info += struct.pack("<Q", n_embd)               # ne[0]
+        info += struct.pack("<I", GGML_TYPE_F32)        # 张量类型：ggml_type 枚举的 F32
+        info += struct.pack("<Q", offset)
+        infos.append(info)
+        offset += n_embd * 4
+        offset = (offset + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+
+    # 头部对齐：张量数据区起点要按 ALIGNMENT 对齐
+    header = [b"GGUF", struct.pack("<I", 3), struct.pack("<Q", n_tensors),
+              struct.pack("<Q", len(kvs))]
+    kv_len = sum(len(x) for x in kv_buf)
+    info_len = sum(len(x) for x in infos)
+    data_start = (8 + 8 + 8 + kv_len + info_len + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+    pad = data_start - (8 + 8 + 8 + kv_len + info_len)
+
+    data = bytearray()
+    for L, vec in ordered:
+        v = torch.as_tensor(vec, dtype=torch.float32).flatten()
+        data += v.contiguous().numpy().tobytes()
+        while len(data) % ALIGNMENT:
+            data.append(0)
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "wb") as f:
+        for b in header:
+            f.write(b)
+        for b in kv_buf:
+            f.write(b)
+        for b in infos:
+            f.write(b)
+        f.write(b"\x00" * pad)
+        f.write(bytes(data))
+    return out
+
+
+# ---------------------------------------------------------------- 人格转换
+
+def convert_persona(name, gguf_path, engine, out_dir=None, norm=None):
+    """traits/<name>.pt → traits/<name>.cvec.gguf。
+
+    残差范数来源优先级：
+      1. 显式传入 norm（CLI 用）
+      2. bf16 引擎在线实测（engine 就绪且维度一致）
+      3. .pt 里保存过的 norm（建人格时记录）
+    """
+    p = engine.vector_path(name) if hasattr(engine, "vector_path") else None
+    if p is None or not Path(p).exists():
+        raise RuntimeError(f"人格 {name} 不存在（没有 {name}.pt）")
+    d = torch.load(p, map_location="cpu", weights_only=False)
+    vec = d["vec"].float()
+    layer0 = int(d["layer"])          # 0-based，加在 block L 的输出上
+    dim = vec.numel()
+
+    if not Path(gguf_path).exists():
+        raise RuntimeError(f"GGUF 模型文件不存在：{gguf_path}")
+    n_embd, n_layer = gguf_shape(gguf_path)
+    if dim != n_embd:
+        raise RuntimeError(
+            f"「{name}」是 {dim} 维向量，GGUF 模型是 {n_embd} 维（embedding_length）。"
+            f"向量跟模型绑定：请先在对应 bf16 模型上重建人格（人格库 → 重建全部），再转换。")
+    if layer0 + 1 > n_layer:
+        raise RuntimeError(f"注入层 L{layer0} 超出 GGUF 模型层数（{n_layer} 层）")
+
+    # 范数标定
+    if norm is None and hasattr(engine, "state") and engine.state == "ready" \
+            and engine.cfg is not None \
+            and int(getattr(engine.cfg, "hidden_size", 0) or 0) == dim:
+        norm = engine.residual_norm(layer0)
+    if norm is None:
+        norm = d.get("norm")
+    if norm is None:
+        raise RuntimeError(
+            f"「{name}」缺少残差范数标定：GGUF 后端下量不到，请切回 HF 后端点一次"
+            f"「重建全部」或重新保存该人格。")
+
+    scaled = vec / vec.norm() * float(norm)
+    out = Path(out_dir or Path(p).parent) / f"{name}.cvec.gguf"
+    write_control_vector_gguf(out, {layer0 + 1: scaled}, n_embd)
+    return {"ok": True, "path": str(out), "layer": layer0 + 1,
+            "n_embd": n_embd, "norm": round(float(norm), 3)}
+
+
+def main(argv):
+    import argparse
+    ap = argparse.ArgumentParser(description="人格 .pt → llama.cpp control vector GGUF")
+    ap.add_argument("pt", help="traits/<name>.pt")
+    ap.add_argument("gguf", help="目标 GGUF 模型文件（读 embedding_length 做校验）")
+    ap.add_argument("-o", "--out", default=None, help="输出路径（默认同名 .cvec.gguf）")
+    ap.add_argument("--norm", type=float, default=None,
+                    help="残差中位范数（不传且无 .pt 记录时转换会拒绝）")
+    a = ap.parse_args(argv)
+
+    class _Shim:  # 给 convert_persona 一个最小 engine 接口
+        state = "idle"
+        cfg = None
+
+        @staticmethod
+        def vector_path(name):
+            return a.pt
+
+    r = convert_persona(Path(a.pt).stem, a.gguf, _Shim, out_dir=Path(a.out).parent if a.out else None,
+                        norm=a.norm)
+    print("转换完成：", r["path"], f"direction.{r['layer']}  norm={r['norm']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="ignore") if hasattr(sys.stdout, "reconfigure") else None
+    sys.exit(main(sys.argv[1:]))

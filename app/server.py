@@ -2,30 +2,53 @@
 server.py -- TT_Persona 后端。
 
   D:/AI/LLM/venv/Scripts/python.exe app/server.py
-  → http://127.0.0.1:8791
+  → http://127.0.0.1:8791（端口来自 config.json / TT_PORT / --port）
 """
 
+import asyncio
 import base64
-import io
 import json
+import os
+import queue
+import sys
+import threading
 import time
 from pathlib import Path
 
+# --config 必须在 engine 导入前生效（engine 在 import 时读配置）
+for _i, _a in enumerate(sys.argv):
+    if _a == "--config" and _i + 1 < len(sys.argv):
+        os.environ["TT_CONFIG_PATH"] = sys.argv[_i + 1]
+        break
+
 import torch
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import config as app_config
+import cvec_convert
 from engine import DATA_DIR, TRAIT_DIR, engine
+from gguf_backend import gguf
 
 META_PATH = DATA_DIR / "personas.json"
 DIST = Path(__file__).resolve().parent / "web" / "dist"
 
 app = FastAPI(title="TT_Persona")
+# 本地工具不做开放 CORS：只放行本机 dev server 和 Tauri 外壳，
+# 防止任意网页跨域调用本地接口（读人格库 / 消耗 GPU / 写数据）
 app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+    CORSMiddleware,
+    allow_origins=[
+        "http://127.0.0.1:5273",
+        "http://localhost:5273",
+        "tauri://localhost",
+        "http://tauri.localhost",
+    ],
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
@@ -89,6 +112,8 @@ class PersonaIn(BaseModel):
     # kind="neuron" 时不建向量，只存 specs（层 + 编号 + 剂量）
     kind: str = "trait"
     specs: list[dict] = []
+    # 同名覆盖要显式确认，避免误操作静默丢数据
+    overwrite: bool = False
 
 
 class PersonaPatch(BaseModel):
@@ -123,17 +148,134 @@ class InspectIn(BaseModel):
 
 # ---------------------------------------------------------------- 基础
 
+def gguf_mode():
+    """gguf_path 配置了非空路径 = 走 GGUF 旁路后端（bf16 引擎不加载）"""
+    return bool((engine.settings.get("gguf_path") or "").strip())
+
+
+def require_hf(what):
+    if gguf_mode():
+        raise HTTPException(
+            409, f"GGUF 后端不支持{what}（llama.cpp 没有逐层 hidden states / down_proj 访问 API）。"
+                 f"造向量、试层、神经元扫描、重建请切回 HF 后端：设置 → 清空 gguf_path → 重试加载。")
+
+
+def _gguf_boot():
+    try:
+        gguf.ensure(engine.settings, [], TRAIT_DIR)
+    except Exception as e:
+        print("[server] GGUF 后端启动失败：", e, flush=True)
+
+
 @app.on_event("startup")
 def _startup():
     discover()
-    engine.load_async()
+    if gguf_mode():
+        threading.Thread(target=_gguf_boot, daemon=True).start()
+    else:
+        engine.load_async()
 
 
 @app.get("/api/status")
 def status():
+    if gguf_mode():
+        st = gguf.snapshot()
+        gp = engine.settings.get("gguf_path")
+        if gp and Path(gp).exists():
+            try:
+                n_embd, n_layer = cvec_convert.gguf_shape(gp)
+                st["model"] = Path(gp).stem
+                st["layers"] = n_layer
+                st["hidden"] = n_embd
+                st["intermediate"] = 0
+            except Exception:
+                pass
+        st["supports_neuron"] = False
+        st["neuron_hint"] = ("GGUF 后端只支持方向级人格注入；神经元扫描/注入不可用。"
+                             "需要神经元模式请切回 HF 后端。")
+        st["supports_build_trait"] = False
+        st["personas"] = len(discover())
+        st["task"] = ""
+        st["progress"] = None
+        st["dtype"] = "gguf"
+        st["gguf_path"] = gp
+        return st
     st = engine.status()
     st["personas"] = len(discover())
+    st["backend"] = "hf"
+    st["supports_build_trait"] = True
     return st
+
+
+# ---------------------------------------------------------------- 配置与引擎
+
+class ConfigPatch(BaseModel):
+    model_dir: str | None = None
+    model_id: str | None = None
+    port: int | None = None
+    device: str | None = None
+    dtype: str | None = None
+    gguf_path: str | None = None
+    traits_dir: str | None = None
+    trust_remote_code: bool | None = None
+    llama_server_bin: str | None = None
+    gguf_port: int | None = None
+    gguf_ngl: int | None = None
+    gguf_ctx: int | None = None
+
+
+@app.get("/api/config")
+def get_config():
+    cfg = {k: engine.settings.get(k) for k in app_config.DEFAULTS}
+    cfg["config_path"] = str(app_config.config_path())
+    cfg["env_active"] = engine.env_active
+    cfg["sources"] = engine.sources
+    return cfg
+
+
+@app.patch("/api/config")
+def patch_config(body: ConfigPatch):
+    partial = {k: v for k, v in body.model_dump(exclude_none=True).items()
+               if k in app_config.DEFAULTS}
+    if not partial:
+        raise HTTPException(400, "没有可更新的配置项")
+    p = app_config.save(partial)
+    # 让运行中的 engine 立即看到新配置（加载动作由调用方触发）
+    engine.settings, engine.env_active, engine.sources = app_config.load()
+    return {"ok": True, "saved": partial, "config_path": str(p),
+            "note": "已写入 config.json。模型路径/精度等改动需点「重试加载」或重启后端生效；"
+                    "环境变量优先级更高。端口改动需重启后端。"}
+
+
+@app.post("/api/engine/reload")
+def engine_reload():
+    """重读配置并重新加载后端：error 态自救、换模型路径都走这里。"""
+    if gguf_mode():
+        try:
+            gguf.restart(engine.settings, TRAIT_DIR)
+        except Exception as e:
+            raise HTTPException(502, f"GGUF 后端重启失败：{e}")
+        return {"ok": True, "state": gguf.state}
+    if engine.state == "loading":
+        raise HTTPException(409, "模型正在加载中，请稍候")
+    if engine.lock.locked():
+        raise HTTPException(409, "有生成或扫描任务进行中，结束后再重载")
+    ok = engine.reload_async()
+    if not ok:
+        raise HTTPException(409, "模型正在加载中，请稍候")
+    return {"ok": True, "state": "loading"}
+
+
+@app.get("/api/engine/log")
+def engine_log():
+    """桌面版后端日志（由 Tauri 外壳写进 %APPDATA%/TT_Persona/backend.log）。"""
+    base = os.environ.get("APPDATA")
+    p = Path(base) / "TT_Persona" / "backend.log" if base else None
+    if p and p.exists():
+        lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()[-200:]
+        return {"exists": True, "path": str(p), "lines": lines}
+    return {"exists": False, "path": str(p) if p else "",
+            "lines": ["（网页版模式下日志在后端控制台窗口里）"]}
 
 
 # ---------------------------------------------------------------- 人格 CRUD
@@ -160,7 +302,14 @@ def get_pairs(name: str):
 
 @app.post("/api/personas")
 def create_persona(body: PersonaIn):
+    import re
+
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+", body.name or ""):
+        raise HTTPException(400, "人格名字只能用英文字母、数字、下划线和连字符")
+    require_hf("新建人格（要算向量或校验神经元编号）")
     meta = discover()
+    if body.name in meta and not body.overwrite:
+        raise HTTPException(409, f"人格「{body.name}」已存在。要覆盖它，请在确认框里选择覆盖。")
 
     # 神经元型：只记配方，不建向量
     if body.kind == "neuron":
@@ -169,6 +318,14 @@ def create_persona(body: PersonaIn):
         ok, why = engine.supports_neuron()
         if not ok:
             raise HTTPException(409, why)
+        n_layers = len(engine.layers) if engine.layers else 0
+        inter = int(getattr(engine.cfg, "intermediate_size", 0) or 0)
+        for spec in body.specs:
+            L, j = int(spec.get("layer", -1)), int(spec.get("neuron", -1))
+            if not (0 <= L < n_layers) or not (0 <= j < inter):
+                raise HTTPException(400, f"规格越界：L{L} N{j}"
+                                         f"（层号 0~{n_layers - 1}，神经元 0~{inter - 1}）。"
+                                         "换模型后编号会失效，请重新扫描。")
         meta[body.name] = {
             "name": body.name,
             "label": body.label or body.name,
@@ -187,8 +344,16 @@ def create_persona(body: PersonaIn):
         raise HTTPException(400, "正负提示词都不能为空")
     if len(body.target) != len(body.neutral):
         raise HTTPException(400, "正负提示词数量要一致")
+    if engine.state != "ready":
+        raise HTTPException(409, f"模型未就绪（{engine.state}），无法计算向量")
+    n_layers = len(engine.layers) if engine.layers else 0
+    if not (0 <= body.layer < n_layers):
+        raise HTTPException(400, f"注入层越界：{body.layer} 不在 0~{n_layers - 1} 范围内")
     vec = engine.build_trait({"target": body.target, "neutral": body.neutral}, body.layer)
-    torch.save({"vec": vec, "layer": body.layer, "name": body.name, "dim": vec.numel()},
+    # 保存残差中位范数：GGUF 转换器在引擎不加载时也能标定剂量
+    norm = float(engine.residual_norm(body.layer))
+    torch.save({"vec": vec, "layer": body.layer, "name": body.name, "dim": vec.numel(),
+                "norm": norm},
                engine.vector_path(body.name))
     pairs_path(body.name).write_text(
         json.dumps({"target": body.target, "neutral": body.neutral},
@@ -222,46 +387,73 @@ def delete_persona(name: str):
     meta = discover()
     meta.pop(name, None)
     save_meta(meta)
-    for p in (engine.vector_path(name), pairs_path(name)):
+    for p in (engine.vector_path(name), pairs_path(name),
+              TRAIT_DIR / f"{name}.cvec.gguf"):
         if p.exists():
             p.unlink()
+    return {"ok": True}
+
+
+@app.post("/api/scan-cancel")
+def scan_cancel():
+    """叫停当前的长扫描任务（试层/因果扫描/重建全部）"""
+    engine.cancel.set()
     return {"ok": True}
 
 
 @app.post("/api/personas/rebuild")
 def rebuild_personas():
     """换模型后，用各自的提示词为当前模型重算全部人格向量"""
+    require_hf("重建全部（要算向量）")
     if engine.state != "ready":
         raise HTTPException(409, f"模型尚未就绪（{engine.state}）")
     meta = discover()
+    names = [n for n, m in meta.items() if pairs_path(n).exists()]
     rebuilt, skipped = [], []
-    for name, m in meta.items():
-        p = pairs_path(name)
-        if not p.exists():
-            skipped.append(name)
-            continue
-        pairs = json.loads(p.read_text(encoding="utf-8"))
-        if not pairs.get("target"):
-            skipped.append(name)
-            continue
-        layer = int(m.get("layer", 18))
-        try:
-            vec = engine.build_trait(pairs, layer)
-        except Exception as e:
-            skipped.append(f"{name}({e})")
-            continue
-        torch.save({"vec": vec, "layer": layer, "name": name, "dim": vec.numel()},
-                   engine.vector_path(name))
-        rebuilt.append(name)
-    return {"ok": True, "rebuilt": rebuilt, "skipped": skipped,
+    cancelled = False
+    engine.cancel.clear()
+    engine.progress = {"task": "重建人格", "current": 0, "total": len(names)}
+    try:
+        for i, name in enumerate(names):
+            if engine.cancel.is_set():
+                cancelled = True
+                break
+            engine.progress = {"task": "重建人格", "current": i, "total": len(names)}
+            m = meta[name]
+            pairs = json.loads(pairs_path(name).read_text(encoding="utf-8"))
+            if not pairs.get("target"):
+                skipped.append(name)
+                continue
+            layer = int(m.get("layer", 18))
+            try:
+                vec = engine.build_trait(pairs, layer)
+            except Exception as e:
+                skipped.append(f"{name}({e})")
+                continue
+            torch.save({"vec": vec, "layer": layer, "name": name, "dim": vec.numel(),
+                        "norm": float(engine.residual_norm(layer))},
+                       engine.vector_path(name))
+            if m.get("needs_rebuild"):
+                m["needs_rebuild"] = False
+            rebuilt.append(name)
+    finally:
+        engine.progress = None
+    save_meta(meta)
+    return {"ok": True, "rebuilt": rebuilt, "skipped": skipped, "cancelled": cancelled,
             "hidden": int(getattr(engine.cfg, "hidden_size", 0) or 0)}
 
 
 @app.get("/api/personas-export")
 def export_personas():
-    """导出全部人格：元数据 + 提示词 + 向量（base64 float32）"""
+    """导出全部人格：元数据 + 提示词 + 向量（base64 float32）。
+    version 2：新增 backend / quant 字段；导入端兼容 version 1。"""
     meta = discover()
-    bundle = {"version": 1, "model": "Qwen3.5-4B", "exported": time.strftime("%Y-%m-%d %H:%M"),
+    bundle = {"version": 2,
+              "backend": "gguf" if gguf_mode() else "hf",
+              "model": engine.model_name if not gguf_mode() else Path(
+                  engine.settings.get("gguf_path", "?")).stem,
+              "quant": "gguf" if gguf_mode() else "bf16",
+              "exported": time.strftime("%Y-%m-%d %H:%M"),
               "personas": []}
     for name, m in meta.items():
         p = engine.vector_path(name)
@@ -282,33 +474,197 @@ def export_personas():
 
 @app.post("/api/personas-import")
 def import_personas(bundle: dict):
-    n = 0
+    """导入人格包。逐条校验：名字不合法/向量解码失败 → 拒绝；
+    向量维度对不上当前模型 → 不落向量文件，导入提示词并标记 needs_rebuild。"""
     meta = discover()
+    hidden = int(getattr(engine.cfg, "hidden_size", 0) or 0)
+    imported, needs_rebuild, rejected = [], [], []
     for item in bundle.get("personas", []):
-        m = item["meta"]
-        name = m["name"]
-        raw = base64.b64decode(item["vector_b64"])
-        vec = torch.frombuffer(bytearray(raw), dtype=torch.float32).clone()
-        torch.save({"vec": vec, "layer": m["layer"], "name": name, "dim": vec.numel()},
-                   engine.vector_path(name))
+        m = item.get("meta") or {}
+        name = m.get("name")
+        import re
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_\-]+", name):
+            rejected.append({"name": str(name or "?"), "reason": "条目缺 name 或名字不合法"})
+            continue
+        vec = None
+        raw = item.get("vector_b64")
+        if raw:
+            try:
+                vec = torch.frombuffer(bytearray(base64.b64decode(raw)),
+                                       dtype=torch.float32).clone()
+            except Exception as e:
+                rejected.append({"name": name, "reason": f"向量解码失败：{e}"})
+                continue
+            if hidden and vec.numel() != hidden:
+                needs_rebuild.append({
+                    "name": name,
+                    "reason": f"向量 {vec.numel()} 维 ≠ 当前模型 {hidden} 维，已导入提示词，请点「重建全部」",
+                })
+                vec = None
+        if vec is not None:
+            torch.save({"vec": vec, "layer": m.get("layer", 18), "name": name,
+                        "dim": vec.numel()}, engine.vector_path(name))
         if item.get("pairs"):
             pairs_path(name).write_text(
                 json.dumps(item["pairs"], ensure_ascii=False, indent=2), encoding="utf-8")
+        m = dict(m)
+        m["needs_rebuild"] = vec is None
         meta[name] = m
-        n += 1
+        imported.append(name)
     save_meta(meta)
-    return {"ok": True, "imported": n}
+    return {"ok": True, "imported": len(imported), "names": imported,
+            "needs_rebuild": needs_rebuild, "rejected": rejected}
+
+
+@app.post("/api/personas/{name}/convert")
+def convert_persona_ep(name: str, body: dict | None = None):
+    """traits/<name>.pt → traits/<name>.cvec.gguf（llama.cpp control vector）。
+
+    HF 后端下在线实测残差范数；GGUF 后端下用 .pt 里保存的 norm。
+    """
+    gp = ((body or {}).get("gguf_path") or engine.settings.get("gguf_path") or "").strip()
+    if not gp:
+        raise HTTPException(400, "没有指定目标 GGUF 模型：请求体传 gguf_path，或在设置里配置")
+    try:
+        return cvec_convert.convert_persona(name, gp, engine, out_dir=TRAIT_DIR)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
 
 
 # ---------------------------------------------------------------- 生成
 
+def cvec_args_for(injection):
+    """把注入参数编译成 (相对文件名, strength) 列表 + 描述。
+
+    strength == bf16 侧的 α（残差范数已在转换时烘进文件，剂量语义跨后端一致）。
+    """
+    if not injection or injection.get("mode") in (None, "none"):
+        return [], "baseline"
+    mode = injection.get("mode")
+    if mode == "trait":
+        name = injection["trait"]
+        alpha = float(injection.get("alpha", 0.8))
+        return [(f"{name}.cvec.gguf", alpha)], f"{name} · GGUF · α={alpha:.2f}"
+    if mode == "multi":
+        items = injection.get("items", [])
+        alpha = float(injection.get("alpha", 0.8))
+        total = sum(max(0.0, float(it.get("weight", 1.0))) for it in items) or 1.0
+        args = [(f"{it['trait']}.cvec.gguf", float(it.get("weight", 1.0)) / total * alpha)
+                for it in items]
+        desc = " + ".join(f"{it['trait']}×{float(it.get('weight', 1.0)):.1f}" for it in items)
+        return args, desc + f" · GGUF · α={alpha:.2f}"
+    if mode == "neuron":
+        raise HTTPException(409, "GGUF 后端物理上不支持神经元级注入"
+                                 "（llama.cpp 没有逐层干预 API）。请用方向型人格，或切回 HF 后端。")
+    raise HTTPException(400, f"未知注入模式：{mode}")
+
+
 @app.post("/api/chat")
-def chat(body: ChatIn):
-    def gen():
-        for kind, payload in engine.stream(
-                body.messages, body.injection, body.temperature,
-                body.max_tokens, body.thinking):
-            yield f"data: {json.dumps({'type': kind, 'payload': payload}, ensure_ascii=False)}\n\n"
+async def chat(body: ChatIn, request: Request):
+    """SSE 流式对话。GGUF 后端走 llama-server 桥接；HF 后端走 engine。"""
+    if gguf_mode():
+        return _gguf_chat(body, request)
+    return _hf_chat(body, request)
+
+
+def _gguf_chat(body: ChatIn, request: Request):
+    cancel = threading.Event()
+    q: queue.Queue = queue.Queue()
+
+    def worker():
+        try:
+            args, desc = cvec_args_for(body.injection)
+            q.put(("meta", {"injection": desc, "layer": None}))
+            for fname, _s in args:
+                pname = fname.removesuffix(".cvec.gguf")
+                if not (TRAIT_DIR / fname).exists():
+                    raise RuntimeError(
+                        f"「{pname}」还没有 GGUF 控制向量文件：去人格库对该人格点「转 GGUF」"
+                        f"（POST /api/personas/{pname}/convert）。")
+            gguf.ensure(engine.settings, args, TRAIT_DIR)  # 参数变了会懒重启（5~30s）
+            for kind, payload in gguf.chat_stream(
+                    body.messages, body.temperature, body.max_tokens,
+                    thinking=body.thinking, cancel=cancel):
+                q.put((kind, payload))
+                if cancel.is_set():
+                    break
+        except HTTPException as e:
+            q.put(("error", e.detail))
+        except Exception as e:
+            q.put(("error", str(e)))
+        finally:
+            q.put(None)
+
+    async def gen():
+        threading.Thread(target=worker, daemon=True).start()
+        try:
+            while True:
+                if await request.is_disconnected():
+                    cancel.set()
+                    return
+                try:
+                    item = q.get_nowait()
+                except queue.Empty:
+                    await asyncio.sleep(0.03)
+                    continue
+                if item is None:
+                    return
+                kind, payload = item
+                yield f"data: {json.dumps({'type': kind, 'payload': payload}, ensure_ascii=False)}\n\n"
+                if kind in ("done", "error"):
+                    return
+        finally:
+            cancel.set()
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _hf_chat(body: ChatIn, request: Request):
+    """SSE 流式对话。
+
+    生成跑在 worker 线程里，async 生成器一边把事件搬到客户端，
+    一边轮询断连：客户端一走就 cancel.set()，engine 在下一个
+    token 边界叫停 generate 并释放锁——不再出现 330s 锁死。
+    """
+    cancel = threading.Event()
+    q: queue.Queue = queue.Queue()
+
+    def worker():
+        gen = engine.stream(body.messages, body.injection, body.temperature,
+                            body.max_tokens, body.thinking, cancel=cancel)
+        try:
+            for kind, payload in gen:
+                q.put((kind, payload))
+                if cancel.is_set():
+                    break
+        except Exception as e:
+            q.put(("error", f"{type(e).__name__}: {e}"))
+        finally:
+            gen.close()   # 显式关掉生成器，finally 里的锁释放立刻执行
+            q.put(None)
+
+    async def gen():
+        threading.Thread(target=worker, daemon=True).start()
+        try:
+            while True:
+                if await request.is_disconnected():
+                    cancel.set()
+                    return
+                try:
+                    item = q.get_nowait()
+                except queue.Empty:
+                    await asyncio.sleep(0.03)
+                    continue
+                if item is None:
+                    return
+                kind, payload = item
+                yield f"data: {json.dumps({'type': kind, 'payload': payload}, ensure_ascii=False)}\n\n"
+                if kind in ("done", "error"):
+                    return
+        finally:
+            # 无论哪条路退出（断开/收尾/异常）都叫停生成，锁一定会被释放
+            cancel.set()
 
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -318,6 +674,7 @@ def chat(body: ChatIn):
 
 @app.post("/api/scan")
 def scan(body: ScanIn):
+    require_hf("相关性扫描")
     if not body.target or not body.neutral:
         raise HTTPException(400, "需要正负提示词")
     if not body.layers:
@@ -327,6 +684,8 @@ def scan(body: ScanIn):
                            body.layers, body.topk)
     except RuntimeError as e:
         raise HTTPException(409, str(e))
+    except Exception as e:
+        raise HTTPException(400, f"扫描失败：{type(e).__name__}: {str(e)[:200]}")
 
 
 class CausalIn(BaseModel):
@@ -348,6 +707,7 @@ class ProbeIn(BaseModel):
 
 @app.post("/api/probe-layers")
 def probe_layers(body: ProbeIn):
+    require_hf("试层")
     if not body.target or len(body.target) != len(body.neutral):
         raise HTTPException(400, "正负提示词数量要一致")
     try:
@@ -355,24 +715,32 @@ def probe_layers(body: ProbeIn):
                                    body.layers, body.alpha, body.prompt, body.max_tokens)
     except RuntimeError as e:
         raise HTTPException(409, str(e))
+    except Exception as e:
+        raise HTTPException(400, f"试层失败：{type(e).__name__}: {str(e)[:200]}")
 
 
 @app.post("/api/scan-causal")
 def scan_causal(body: CausalIn):
+    require_hf("因果扫描")
     try:
         return engine.scan_causal(body.layer, body.prompt, body.dose,
                                   body.sample, body.topk)
     except RuntimeError as e:
         raise HTTPException(409, str(e))
+    except Exception as e:
+        raise HTTPException(400, f"因果扫描失败：{type(e).__name__}: {str(e)[:200]}")
 
 
 @app.post("/api/neuron/inspect")
 def inspect(body: InspectIn):
+    require_hf("神经元详情")
     try:
         return engine.inspect_neuron(body.layer, body.neuron,
                                      {"target": body.target, "neutral": body.neutral})
     except RuntimeError as e:
         raise HTTPException(409, str(e))
+    except Exception as e:
+        raise HTTPException(400, f"神经元详情失败：{type(e).__name__}: {str(e)[:200]}")
 
 
 # ---------------------------------------------------------------- 静态托管
@@ -389,5 +757,13 @@ if DIST.exists():
 
 
 if __name__ == "__main__":
+    import argparse
+
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8791, log_level="info")
+
+    ap = argparse.ArgumentParser(description="TT_Persona 后端")
+    ap.add_argument("--config", help="config.json 路径（默认 %APPDATA%/TT_Persona/config.json）")
+    ap.add_argument("--port", type=int, help="覆盖配置里的端口")
+    args = ap.parse_args()
+    port = args.port or int(engine.settings.get("port", 8791))
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")

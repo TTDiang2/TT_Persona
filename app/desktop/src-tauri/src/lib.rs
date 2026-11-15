@@ -2,7 +2,11 @@
 //!
 //! 窗口里装的是 `app/web/dist` 那套页面，接口指向本机 8791。
 //! 启动时先探一下端口：后端已经在跑就直接用，没跑就按配置拉起来。
+//! 后端输出写进 %APPDATA%/TT_Persona/backend.log（滚动保留），UI 出错时可从
+//! `GET /api/engine/log` 读到——之前丢弃 stdout/stderr，加载失败只能盲猜。
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -16,6 +20,11 @@ const PORT: u16 = 8791;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+fn appdata_dir() -> PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(base).join("TT_Persona")
+}
+
 fn backend_up() -> bool {
     match format!("127.0.0.1:{PORT}").parse() {
         Ok(addr) => TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok(),
@@ -25,8 +34,7 @@ fn backend_up() -> bool {
 
 /// %APPDATA%\TT_Persona\backend.json —— 用户可以改这里的 Python 和脚本路径
 fn config_path() -> PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(base).join("TT_Persona").join("backend.json")
+    appdata_dir().join("backend.json")
 }
 
 fn read_backend() -> (String, String) {
@@ -61,15 +69,53 @@ fn read_backend() -> (String, String) {
     (python, server)
 }
 
+/// backend.log 超过 64KB 时只留最后 200 行，防止无限增长
+fn rotate_log(path: &std::path::Path) {
+    let ok_size = std::fs::metadata(path).map(|m| m.len() < 64 * 1024).unwrap_or(true);
+    if ok_size {
+        return;
+    }
+    if let Ok(txt) = std::fs::read_to_string(path) {
+        let lines: Vec<&str> = txt.lines().collect();
+        let start = lines.len().saturating_sub(200);
+        let _ = std::fs::write(path, format!("{}\n", lines[start..].join("\n")));
+    }
+}
+
 fn spawn_backend() {
     let (python, server) = read_backend();
+    let dir = appdata_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let log_path = dir.join("backend.log");
+    rotate_log(&log_path);
+
     let mut cmd = Command::new(&python);
-    cmd.arg(&server)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(dir) = PathBuf::from(&server).parent() {
-        cmd.current_dir(dir);
+    cmd.arg(&server).stdin(Stdio::null());
+    match OpenOptions::new().create(true).append(true).open(&log_path) {
+        Ok(log) => {
+            let _ = writeln!(
+                log,
+                "\n===== {} 拉起后端 =====",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            );
+            match log.try_clone() {
+                Ok(log2) => {
+                    cmd.stdout(Stdio::from(log)).stderr(Stdio::from(log2));
+                }
+                Err(_) => {
+                    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                }
+            }
+        }
+        Err(_) => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    if let Some(parent) = PathBuf::from(&server).parent() {
+        cmd.current_dir(parent);
     }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);

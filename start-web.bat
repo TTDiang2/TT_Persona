@@ -9,9 +9,7 @@ set "SERVER=%APP%\server.py"
 set "PORT=8791"
 set "URL=http://127.0.0.1:%PORT%"
 
-rem ===== 默认模型：Qwen3.5-4B =====
-set "TT_MODEL_DIR=D:\AI\LLM\models\Qwen3.5-4B"
-set "TT_MODEL_ID=Qwen/Qwen3.5-4B"
+rem ===== 模型路径在 %APPDATA%\TT_Persona\config.json 里改（或设 TT_MODEL_DIR 覆盖）=====
 
 if not exist "%PY%" (
   echo [错误] 找不到 Python: %PY%
@@ -30,7 +28,7 @@ call :check_port
 if "%RUNNING%"=="1" (
   echo [1/2] 后端已在运行，直接使用
 ) else (
-  echo [1/2] 启动后端 ... 模型 %TT_MODEL_ID%
+  echo [1/2] 启动后端 ...
   start "TT_Persona 后端" /D "%APP%" "%PY%" "%SERVER%"
 )
 
@@ -40,6 +38,7 @@ start "" "%URL%"
 
 echo.
 echo 已打开浏览器。模型加载需要十几秒，页面顶部显示"就绪"即可使用。
+echo 模型路径 / 端口在 %%APPDATA%%\TT_Persona\config.json 里改。
 echo 关掉"TT_Persona 后端"窗口即可停止服务。
 timeout /t 4 /nobreak >nul
 exit /b 0
