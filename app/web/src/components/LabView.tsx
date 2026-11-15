@@ -13,11 +13,25 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
   const [input, setInput] = useState("")
   const [busy, setBusy] = useState(false)
   const scroller = useRef<HTMLDivElement>(null)
+  const abortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     const el = scroller.current
     if (el) el.scrollTop = el.scrollHeight
   }, [ctx.messages])
+
+  function markLast(patch: Partial<Msg>) {
+    ctx.setMessages((prev) => {
+      const next = [...prev]
+      const last = next[next.length - 1]
+      if (last?.role === "assistant") next[next.length - 1] = { ...last, ...patch }
+      return next
+    })
+  }
+
+  function stop() {
+    abortRef.current?.abort()
+  }
 
   async function send() {
     const text = input.trim()
@@ -27,6 +41,8 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
     setInput("")
     setBusy(true)
     ctx.setMessages([...outgoing, { role: "assistant", content: "" }])
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
 
     try {
       await streamChat(
@@ -47,43 +63,23 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
               return next
             })
           } else if (ev.type === "meta") {
-            ctx.setMessages((prev) => {
-              const next = [...prev]
-              const last = next[next.length - 1]
-              if (last?.role === "assistant")
-                next[next.length - 1] = {
-                  ...last,
-                  label: ev.payload.injection,
-                  color: ctx.active?.color,
-                }
-              return next
-            })
+            markLast({ label: ev.payload.injection, color: ctx.active?.color })
           } else if (ev.type === "done") {
-            ctx.setMessages((prev) => {
-              const next = [...prev]
-              const last = next[next.length - 1]
-              if (last?.role === "assistant")
-                next[next.length - 1] = {
-                  ...last,
-                  seconds: ev.payload.seconds,
-                  tps: ev.payload.tok_per_s,
-                }
-              return next
-            })
+            markLast({ seconds: ev.payload.seconds, tps: ev.payload.tok_per_s })
           } else if (ev.type === "error") {
-            ctx.setMessages((prev) => {
-              const next = [...prev]
-              const last = next[next.length - 1]
-              if (last?.role === "assistant")
-                next[next.length - 1] = { ...last, content: ev.payload, error: true }
-              return next
-            })
+            markLast({ content: ev.payload, error: true })
           }
         },
+        ctrl.signal,
       )
     } catch (e) {
-      ctx.toast("生成失败", String(e), "error")
+      if ((e as Error)?.name === "AbortError") {
+        markLast({ stopped: true })
+      } else {
+        ctx.toast("生成失败", String(e), "error")
+      }
     } finally {
+      abortRef.current = null
       setBusy(false)
     }
   }
@@ -99,9 +95,13 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
             <span className="rounded-full bg-[#F5F3EF] px-2 py-0.5 text-[10px] text-[#78716C]">
               {ctx.mode === "trait"
                 ? `${ctx.active?.label ?? "baseline"} · L${ctx.layer} · α ${ctx.alpha.toFixed(2)}`
-                : ctx.specs.length
-                  ? `${ctx.specs.length} 个神经元`
-                  : "baseline"}
+                : ctx.mode === "mix"
+                  ? ctx.mixItems.length
+                    ? `组合 ×${ctx.mixItems.length} · α ${ctx.alpha.toFixed(2)}`
+                    : "baseline"
+                  : ctx.specs.length
+                    ? `${ctx.specs.length} 个神经元`
+                    : "baseline"}
             </span>
           </div>
           <button
@@ -141,11 +141,13 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
               className="max-h-40 min-h-[44px] flex-1 resize-none bg-transparent px-2 py-1 text-[13px] leading-relaxed outline-none placeholder:text-[#B5B0A8]"
             />
             <button
-              onClick={send}
-              disabled={busy || !input.trim()}
-              className="rounded-lg bg-[#1C1917] px-3.5 py-2 text-[12px] text-white transition disabled:bg-[#D6D2CB]"
+              onClick={busy ? stop : send}
+              disabled={!busy && !input.trim()}
+              className={`rounded-lg px-3.5 py-2 text-[12px] text-white transition ${
+                busy ? "bg-[#E24B4A] hover:bg-[#C43D3C]" : "bg-[#1C1917] disabled:bg-[#D6D2CB]"
+              }`}
             >
-              {busy ? "…" : "发送"}
+              {busy ? "停止" : "发送"}
             </button>
           </div>
         </div>
@@ -166,9 +168,13 @@ function Bubble({ msg, color }: { msg: Msg; color: string }) {
       </div>
     )
   }
-  const streaming = msg.seconds == null && !msg.error
+  const streaming = msg.seconds == null && !msg.error && !msg.stopped
   const parts = (msg.label ?? "baseline").split(" · ")
-  const timing = [msg.seconds != null ? `${msg.seconds}s` : null, msg.tps ? `${msg.tps} tok/s` : null]
+  const timing = [
+    msg.seconds != null ? `${msg.seconds}s` : null,
+    msg.tps ? `${msg.tps} tok/s` : null,
+    msg.stopped ? "已停止" : null,
+  ]
     .filter(Boolean)
     .join(" · ")
   const badge = [parts.slice(1).join(" · "), timing].filter(Boolean).join(" · ")

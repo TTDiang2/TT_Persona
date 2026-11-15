@@ -78,12 +78,22 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
           </div>
 
           <div className="rounded-xl bg-[#F7F5F1] p-3">
-            <div className="text-[10px] text-[#A8A29E]">实测规律</div>
-            <div className="mt-1.5 space-y-1 text-[10.5px] leading-relaxed text-[#78716C]">
-              <div>· α &lt; 0.6 基本看不出变化</div>
-              <div>· 0.6 – 0.9 人格清晰且连贯</div>
-              <div>· α &gt; 1.0 开始复读、能力下降</div>
+            <div className="text-[10px] text-[#A8A29E]">
+              {ctx.status?.backend === "gguf" ? "GGUF 剂量规律" : "实测规律"}
             </div>
+            {ctx.status?.backend === "gguf" ? (
+              <div className="mt-1.5 space-y-1 text-[10.5px] leading-relaxed text-[#78716C]">
+                <div>· α 直接映射 llama.cpp 的 control-vector strength</div>
+                <div>· 量化模型从 0.8 起步，1.2 以上崩坏趋势需重测</div>
+                <div>· 换人格或改 α 会重启 llama-server（几秒到半分钟）</div>
+              </div>
+            ) : (
+              <div className="mt-1.5 space-y-1 text-[10.5px] leading-relaxed text-[#78716C]">
+                <div>· α &lt; 0.6 基本看不出变化</div>
+                <div>· 0.6 – 0.9 人格清晰且连贯</div>
+                <div>· α &gt; 1.0 开始复读、能力下降</div>
+              </div>
+            )}
           </div>
         </>
       ) : ctx.mode === "mix" ? (
@@ -159,14 +169,15 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
 }
 
 function ManualAdd({ ctx }: { ctx: Ctx }) {
+  const totalLayers = ctx.status?.layers ?? 32
   return (
     <form
       className="mt-1 flex items-center gap-1.5"
       onSubmit={(e) => {
         e.preventDefault()
         const f = new FormData(e.currentTarget)
-        const layer = Number(f.get("layer"))
-        const neuron = Number(f.get("neuron"))
+        const layer = Math.max(0, Math.min(totalLayers - 1, Math.round(Number(f.get("layer")))))
+        const neuron = Math.round(Number(f.get("neuron")))
         if (!Number.isFinite(layer) || !Number.isFinite(neuron)) return
         ctx.addSpec({ layer, neuron, dose: 1 })
         ;(e.currentTarget as HTMLFormElement).reset()
@@ -176,6 +187,8 @@ function ManualAdd({ ctx }: { ctx: Ctx }) {
         name="layer"
         placeholder="层"
         defaultValue={ctx.layer}
+        min={0}
+        max={totalLayers - 1}
         className="w-12 rounded-md border border-[#E3E0D9] px-1.5 py-1 text-[11px] outline-none focus:border-[#A8A29E]"
       />
       <input

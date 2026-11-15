@@ -4,6 +4,7 @@ import { PillNavigation } from "@/components/ui/pill-navigation"
 import { VelocityToast } from "@/components/ui/velocity-toast"
 import { ThinkingOrb } from "@/components/ui/thinking-orb"
 import TitleBar from "@/components/TitleBar"
+import SettingsDialog from "@/components/SettingsDialog"
 import LabView from "@/components/LabView"
 import CompareView from "@/components/CompareView"
 import LibraryView from "@/components/LibraryView"
@@ -81,12 +82,25 @@ export default function App() {
     description?: string
     variant: "success" | "error"
   }>({ open: false, title: "", variant: "success" })
+  const [settingsOpen, setSettingsOpen] = useState(false)
 
   const showToast = useCallback(
     (title: string, description?: string, variant: "success" | "error" = "success") =>
       setToast({ open: true, title, description, variant }),
     [],
   )
+
+  const [reloading, setReloading] = useState(false)
+  const retryLoad = useCallback(async () => {
+    setReloading(true)
+    try {
+      await api.reloadEngine()
+    } catch (e) {
+      showToast("无法重载", String(e), "error")
+    } finally {
+      setReloading(false)
+    }
+  }, [showToast])
 
   const refreshPersonas = useCallback(async () => {
     try {
@@ -256,13 +270,20 @@ export default function App() {
             <span className="text-[11px] text-[#57534E]">
               {ready
                 ? status?.busy
-                  ? "占线中"
+                  ? `占线中${status.task ? ` · ${status.task}` : ""}`
                   : "就绪"
                 : status?.state === "error"
                   ? "出错"
                   : "加载中"}
             </span>
           </div>
+          <button
+            onClick={() => setSettingsOpen(true)}
+            title="设置（模型路径 / 端口 / 后端）"
+            className="grid h-7 w-7 place-items-center rounded-full border border-[#E3E0D9] bg-white text-[12px] text-[#57534E] transition hover:border-[#A8A29E] hover:text-[#1C1917]"
+          >
+            ⚙
+          </button>
         </div>
       </header>
 
@@ -281,9 +302,26 @@ export default function App() {
           </div>
         ) : status?.state === "error" ? (
           <div className="grid h-full place-items-center rounded-2xl border border-[#E3E0D9] bg-white">
-            <div className="max-w-md text-center">
+            <div className="max-w-lg text-center">
               <div className="text-[13px] font-medium text-[#A32D2D]">模型加载失败</div>
-              <div className="mt-2 text-[12px] leading-relaxed text-[#57534E]">{status.error}</div>
+              <div className="mt-2 whitespace-pre-wrap text-[12px] leading-relaxed text-[#57534E]">
+                {status.error}
+              </div>
+              <div className="mt-5 flex items-center justify-center gap-2">
+                <button
+                  onClick={retryLoad}
+                  disabled={reloading}
+                  className="rounded-lg bg-[#1C1917] px-4 py-2 text-[12px] text-white transition disabled:bg-[#D6D2CB]"
+                >
+                  {reloading ? "重载中…" : "重试加载"}
+                </button>
+                <button
+                  onClick={() => setSettingsOpen(true)}
+                  className="rounded-lg border border-[#E3E0D9] bg-white px-4 py-2 text-[12px] text-[#57534E] hover:border-[#C9C4BA]"
+                >
+                  检查设置 / 查看日志
+                </button>
+              </div>
             </div>
           </div>
         ) : view === "lab" ? (
@@ -304,6 +342,14 @@ export default function App() {
         description={toast.description}
         variant={toast.variant}
         position="bottom-right"
+      />
+
+      <SettingsDialog
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        status={status}
+        onReload={retryLoad}
+        toast={showToast}
       />
     </div>
   )

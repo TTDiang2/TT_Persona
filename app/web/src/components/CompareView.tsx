@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { AIResponse, AIResponseContent } from "@/components/ui/AIResponse"
 import type { Ctx } from "@/App"
 import type { Injection } from "@/lib/api"
@@ -6,7 +6,7 @@ import { clean, streamChat } from "@/lib/api"
 
 type Slot = { persona: string; alpha: number }
 
-type Result = { text: string; seconds?: number; tps?: number; error?: boolean }
+type Result = { text: string; seconds?: number; tps?: number; error?: boolean; stopped?: boolean }
 
 export default function CompareView({ ctx }: { ctx: Ctx }) {
   const [prompt, setPrompt] = useState("我明天要去新公司报到，有点紧张，给我点建议。")
@@ -16,6 +16,7 @@ export default function CompareView({ ctx }: { ctx: Ctx }) {
   ])
   const [results, setResults] = useState<(Result | null)[]>([null, null, null])
   const [busy, setBusy] = useState(false)
+  const abortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     if (ctx.personas.length < 2) return
@@ -43,11 +44,17 @@ export default function CompareView({ ctx }: { ctx: Ctx }) {
     }),
   ]
 
+  function stop() {
+    abortRef.current?.abort()
+  }
+
   async function run() {
     if (!prompt.trim() || busy) return
     setBusy(true)
     setResults([null, null, null])
     const messages = [{ role: "user", content: prompt.trim() }]
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
     for (let i = 0; i < columns.length; i++) {
       setResults((prev) => {
         const next = [...prev]
@@ -85,15 +92,26 @@ export default function CompareView({ ctx }: { ctx: Ctx }) {
               })
             }
           },
+          ctrl.signal,
         )
       } catch (e) {
+        if ((e as Error)?.name === "AbortError") {
+          setResults((prev) => {
+            const next = [...prev]
+            next[i] = { ...(next[i] ?? { text: "" }), stopped: true }
+            return next
+          })
+          break // 停止 = 整轮停下来，不再跑后面几栏
+        }
         setResults((prev) => {
           const next = [...prev]
           next[i] = { text: String(e), error: true }
           return next
         })
       }
+      if (ctrl.signal.aborted) break
     }
+    abortRef.current = null
     setBusy(false)
   }
 
@@ -109,11 +127,13 @@ export default function CompareView({ ctx }: { ctx: Ctx }) {
             className="min-h-[52px] flex-1 resize-none rounded-lg border border-[#E3E0D9] bg-[#FCFBF9] px-3 py-2 text-[13px] leading-relaxed outline-none focus:border-[#C9C4BA]"
           />
           <button
-            onClick={run}
-            disabled={busy || !prompt.trim()}
-            className="h-[52px] rounded-lg bg-[#1C1917] px-5 text-[12px] text-white transition disabled:bg-[#D6D2CB]"
+            onClick={busy ? stop : run}
+            disabled={!busy && !prompt.trim()}
+            className={`h-[52px] rounded-lg px-5 text-[12px] text-white transition ${
+              busy ? "bg-[#E24B4A] hover:bg-[#C43D3C]" : "bg-[#1C1917] disabled:bg-[#D6D2CB]"
+            }`}
           >
-            {busy ? "运行中…" : "并排运行"}
+            {busy ? "停止" : "并排运行"}
           </button>
         </div>
 
@@ -165,12 +185,21 @@ export default function CompareView({ ctx }: { ctx: Ctx }) {
                   {results[i]?.seconds}s
                 </span>
               )}
+              {results[i]?.stopped && (
+                <span className="ml-auto shrink-0 text-[10px] text-[#B5B0A8]">已停止</span>
+              )}
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
               {results[i]?.text ? (
                 <AIResponse
                   content={clean(results[i]!.text)}
-                  status={results[i]!.error ? "error" : results[i]!.seconds != null ? "complete" : "streaming"}
+                  status={
+                    results[i]!.error
+                      ? "error"
+                      : results[i]!.seconds != null || results[i]!.stopped
+                        ? "complete"
+                        : "streaming"
+                  }
                   modelName=""
                   accentColor={c.color}
                   className="rounded-none bg-transparent p-0 [box-shadow:none]! sm:p-0"

@@ -10,6 +10,8 @@ import { api, PALETTE } from "@/lib/api"
 export default function LibraryView({ ctx }: { ctx: Ctx }) {
   const [editing, setEditing] = useState<Persona | null>(null)
   const [draft, setDraft] = useState<Record<string, number>>({})
+  const [rebuildProgress, setRebuildProgress] = useState<{ current: number; total: number } | null>(null)
+  const [rebuilding, setRebuilding] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
   const goCreate = (mode: "trait" | "neuron") => {
@@ -37,21 +39,67 @@ export default function LibraryView({ ctx }: { ctx: Ctx }) {
   }
 
   async function rebuild() {
+    const withPairs = ctx.personas.filter((p) => p.has_pairs).length
+    if (
+      !window.confirm(
+        `为当前模型重算 ${withPairs} 个人格的向量（有提示词的）。\n` +
+          `预计约 ${Math.max(1, Math.round(withPairs * 1.5))} 秒，期间不能对话。继续？`,
+      )
+    )
+      return
+    setRebuilding(true)
+    const poll = setInterval(async () => {
+      try {
+        const st = await api.status()
+        setRebuildProgress(st.progress?.task === "重建人格" ? st.progress : null)
+      } catch {
+        /* 忽略 */
+      }
+    }, 400)
     try {
       const r = await api.rebuildPersonas()
       await ctx.refreshPersonas()
-      ctx.toast("重建完成", `${r.rebuilt.length} 个人格 · ${r.hidden} 维`)
+      ctx.toast(
+        r.cancelled ? "重建已取消" : "重建完成",
+        `重建 ${r.rebuilt.length} / 跳过 ${r.skipped.length} · ${r.hidden} 维`,
+        r.cancelled ? "error" : "success",
+      )
     } catch (e) {
       ctx.toast("重建失败", String(e), "error")
+    } finally {
+      clearInterval(poll)
+      setRebuildProgress(null)
+      setRebuilding(false)
     }
   }
+
+  function cancelRebuild() {
+    api.cancelScan().catch(() => {})
+  }
+
+  async function convert(p: Persona) {
+    try {
+      const r = await api.convertPersona(p.name)
+      ctx.toast("转换完成", `${p.label || p.name} → ${r.path.split(/[\\/]/).pop()}（direction.${r.layer}，norm ${r.norm}）`)
+    } catch (e) {
+      ctx.toast("转换失败", String(e), "error")
+    }
+  }
+
+  const ggufMode = ctx.status?.backend === "gguf"
 
   async function onImport(file: File) {
     try {
       const bundle = JSON.parse(await file.text())
       const r = await api.importPersonas(bundle)
       await ctx.refreshPersonas()
-      ctx.toast("导入完成", `${r.imported} 个人格`)
+      const parts = [`成功 ${r.imported} 人格`]
+      if (r.needs_rebuild?.length)
+        parts.push(`需重建 ${r.needs_rebuild.length}（${r.needs_rebuild.map((x) => x.name).join("、")}）`)
+      if (r.rejected?.length)
+        parts.push(`拒绝 ${r.rejected.length}（${r.rejected.map((x) => `${x.name}：${x.reason}`).join("；")}）`)
+      const bad = (r.needs_rebuild?.length ?? 0) + (r.rejected?.length ?? 0) > 0
+      ctx.toast(bad ? "导入完成（有注意项）" : "导入完成", parts.join(" · "), bad ? "error" : "success")
     } catch (e) {
       ctx.toast("导入失败", String(e), "error")
     }
@@ -81,10 +129,20 @@ export default function LibraryView({ ctx }: { ctx: Ctx }) {
             导入
           </button>
           <button
-            onClick={rebuild}
-            className="rounded-lg border border-[#E3E0D9] bg-white px-3 py-1.5 text-[11px] text-[#57534E] hover:border-[#C9C4BA]"
+            onClick={rebuilding ? cancelRebuild : rebuild}
+            disabled={ggufMode}
+            title={ggufMode ? "GGUF 后端不能算向量，切回 HF 后端再重建" : undefined}
+            className={`rounded-lg border px-3 py-1.5 text-[11px] transition ${
+              rebuilding
+                ? "border-[#E24B4A] text-[#E24B4A] hover:bg-[#FCEBEB]"
+                : "border-[#E3E0D9] bg-white text-[#57534E] hover:border-[#C9C4BA] disabled:opacity-40"
+            }`}
           >
-            重建全部
+            {rebuilding
+              ? `重建中 ${rebuildProgress?.current ?? 0}/${rebuildProgress?.total ?? "…"} · 取消`
+              : ggufMode
+                ? "重建（需 HF 后端）"
+                : "重建全部"}
           </button>
           <a
             href={api.exportUrl()}
@@ -117,6 +175,11 @@ export default function LibraryView({ ctx }: { ctx: Ctx }) {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
                     <span className="truncate text-[13px] font-medium">{p.label || p.name}</span>
+                    {p.needs_rebuild && (
+                      <span className="shrink-0 rounded bg-[#FCF3E4] px-1 py-0.5 text-[9px] text-[#B26A00]">
+                        需重建
+                      </span>
+                    )}
                     <span
                       className={`shrink-0 rounded px-1 py-0.5 text-[9px] ${
                         p.kind === "neuron"
@@ -187,6 +250,15 @@ export default function LibraryView({ ctx }: { ctx: Ctx }) {
                 >
                   编辑
                 </button>
+                {p.kind !== "neuron" && (
+                  <button
+                    onClick={() => convert(p)}
+                    title="生成 llama.cpp control vector（GGUF 后端注入用）"
+                    className="rounded-md px-2.5 py-1 text-[11px] text-[#78716C] hover:bg-[#F5F3EF]"
+                  >
+                    转 GGUF
+                  </button>
+                )}
                 <div className="ml-auto">
                   <DeleteButton onConfirm={() => remove(p)} />
                 </div>

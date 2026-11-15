@@ -2,6 +2,10 @@ export type Status = {
   state: "idle" | "loading" | "ready" | "error"
   error: string
   busy: boolean
+  task?: string
+  backend?: "hf" | "gguf"
+  gguf_ready?: boolean
+  supports_build_trait?: boolean
   layers: number
   hidden: number
   intermediate: number
@@ -13,6 +17,25 @@ export type Status = {
   personas?: number
   supports_neuron?: boolean
   neuron_hint?: string
+  progress?: { task: string; current: number; total: number } | null
+}
+
+export type AppConfig = {
+  model_dir: string
+  model_id: string
+  port: number
+  device: string
+  dtype: string
+  gguf_path: string
+  traits_dir: string
+  trust_remote_code: boolean
+  llama_server_bin: string
+  gguf_port: number
+  gguf_ngl: number
+  gguf_ctx: number
+  config_path: string
+  env_active: Record<string, string>
+  sources: Record<string, string>
 }
 
 export type Persona = {
@@ -26,6 +49,7 @@ export type Persona = {
   notes: string
   created: string
   has_pairs?: boolean
+  needs_rebuild?: boolean
 }
 
 export type NeuronSpec = {
@@ -49,6 +73,7 @@ export type Msg = {
   seconds?: number
   tps?: number
   error?: boolean
+  stopped?: boolean
 }
 
 export type ScanRow = {
@@ -79,6 +104,21 @@ async function jfetch<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>
 }
 
+/** 同名人格要用户显式确认才允许覆盖（后端 409 拦截） */
+export async function createPersonaWithConfirm(body: Record<string, unknown>) {
+  try {
+    return await api.createPersona(body)
+  } catch (e) {
+    const msg = String(e)
+    if (msg.includes("已存在")) {
+      if (window.confirm(msg + "\n\n覆盖它？旧向量会被替换。")) {
+        return api.createPersona({ ...body, overwrite: true })
+      }
+    }
+    throw e
+  }
+}
+
 export const api = {
   status: () => jfetch<Status>("/api/status"),
   personas: () => jfetch<Persona[]>("/api/personas"),
@@ -90,6 +130,24 @@ export const api = {
       headers: J,
       body: JSON.stringify(body),
     }),
+  getConfig: () => jfetch<AppConfig>("/api/config"),
+  patchConfig: (body: unknown) =>
+    jfetch<{ ok: boolean; note: string }>("/api/config", {
+      method: "PATCH",
+      headers: J,
+      body: JSON.stringify(body),
+    }),
+  reloadEngine: () =>
+    jfetch<{ ok: boolean; state: string }>("/api/engine/reload", { method: "POST" }),
+  engineLog: () =>
+    jfetch<{ exists: boolean; path: string; lines: string[] }>("/api/engine/log"),
+  cancelScan: () =>
+    jfetch<{ ok: boolean }>("/api/scan-cancel", { method: "POST" }),
+  convertPersona: (name: string, body?: { gguf_path?: string }) =>
+    jfetch<{ ok: boolean; path: string; layer: number; n_embd: number; norm: number }>(
+      `/api/personas/${name}/convert`,
+      { method: "POST", headers: J, body: JSON.stringify(body ?? {}) },
+    ),
   patchPersona: (name: string, body: unknown) =>
     jfetch<Persona>(`/api/personas/${name}`, {
       method: "PATCH",
@@ -100,12 +158,18 @@ export const api = {
     jfetch<{ ok: boolean }>(`/api/personas/${name}`, { method: "DELETE" }),
   exportUrl: () => API_BASE + "/api/personas-export",
   rebuildPersonas: () =>
-    jfetch<{ ok: boolean; rebuilt: string[]; skipped: string[]; hidden: number }>(
+    jfetch<{ ok: boolean; rebuilt: string[]; skipped: string[]; cancelled?: boolean; hidden: number }>(
       "/api/personas/rebuild",
       { method: "POST" },
     ),
   importPersonas: (bundle: unknown) =>
-    jfetch<{ ok: boolean; imported: number }>("/api/personas-import", {
+    jfetch<{
+      ok: boolean
+      imported: number
+      names?: string[]
+      needs_rebuild?: { name: string; reason: string }[]
+      rejected?: { name: string; reason: string }[]
+    }>("/api/personas-import", {
       method: "POST",
       headers: J,
       body: JSON.stringify(bundle),
@@ -116,6 +180,7 @@ export const api = {
     jfetch<{
       prompt: string
       alpha: number
+      cancelled?: boolean
       results: { layer: number; text: string; seconds: number }[]
     }>("/api/probe-layers", { method: "POST", headers: J, body: JSON.stringify(body) }),
   scanCausal: (body: unknown) =>
@@ -123,6 +188,7 @@ export const api = {
       layer: number
       sample: number
       scanned: number
+      cancelled?: boolean
       results: { neuron: number; kl: number }[]
     }>("/api/scan-causal", { method: "POST", headers: J, body: JSON.stringify(body) }),
   inspect: (body: unknown) =>

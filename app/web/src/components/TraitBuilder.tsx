@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react"
+import { useMemo, useRef, useState } from "react"
 import type { Ctx } from "@/App"
-import { api, PALETTE } from "@/lib/api"
+import { api, createPersonaWithConfirm, PALETTE } from "@/lib/api"
 
 /** 两种写法各给一份，点一下就能看到格式差别 */
 const SAMPLES = {
@@ -123,6 +123,7 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
   const [neutral, setNeutral] = useState(SAMPLES.fewshot.neutral)
 
   const [probing, setProbing] = useState(false)
+  const [probeProgress, setProbeProgress] = useState<{ current: number; total: number } | null>(null)
   const [probe, setProbe] = useState<{ layer: number; text: string; seconds: number }[] | null>(null)
   const [picked, setPicked] = useState<number | null>(null)
   const [layerInput, setLayerInput] = useState(DEFAULT_LAYERS)
@@ -134,6 +135,7 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
   const [notes, setNotes] = useState("")
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState<string | null>(null)
+  const secPerLayer = useRef(2.8) // 实测滑动值；刚打开时用经验值
 
   const t = useMemo(() => lines(target), [target])
   const n = useMemo(() => lines(neutral), [neutral])
@@ -145,6 +147,12 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
     [layerInput, totalLayers],
   )
 
+  // 手输层号 clamp 到有效范围
+  const pickedClamped =
+    picked == null
+      ? null
+      : Math.max(0, Math.min(totalLayers - 1, Math.round(picked)))
+
   function loadSample(k: SampleKey) {
     setSample(k)
     setTarget(SAMPLES[k].target)
@@ -154,7 +162,13 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
     setSaved(null)
   }
 
+  const ggufMode = ctx.status?.backend === "gguf"
+
   async function runProbe() {
+    if (ggufMode) {
+      ctx.toast("GGUF 后端不支持试层", "先切回 HF 后端（设置 → 清空 gguf_path），试层后保存，再转 GGUF", "error")
+      return
+    }
     if (!matched) {
       ctx.toast("提示词不匹配", `现在 ${t.length} 正 / ${n.length} 负，两边要一样多`, "error")
       return
@@ -166,14 +180,37 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
     setProbing(true)
     setProbe(null)
     setPicked(null)
+    const t0 = performance.now()
+    // 轮询 /api/status 的 progress，显示「第 N/M 层」
+    const poll = setInterval(async () => {
+      try {
+        const st = await api.status()
+        setProbeProgress(st.progress?.task === "试层" ? st.progress : null)
+      } catch {
+        /* 后端抖动忽略 */
+      }
+    }, 400)
     try {
       const r = await api.probeLayers({ target: t, neutral: n, layers: probeLayers, alpha })
       setProbe(r.results)
+      if (r.cancelled) {
+        ctx.toast("试层已取消", `已完成 ${r.results.length} 层，可点选保存`, "error")
+      }
+      const dt = (performance.now() - t0) / 1000
+      if (probeLayers.length && dt > 0 && !r.cancelled) {
+        secPerLayer.current = dt / probeLayers.length // 下一轮预估用实测值
+      }
     } catch (e) {
       ctx.toast("试层失败", String(e), "error")
     } finally {
+      clearInterval(poll)
+      setProbeProgress(null)
       setProbing(false)
     }
+  }
+
+  function cancelProbe() {
+    api.cancelScan().catch(() => {})
   }
 
   async function save() {
@@ -182,10 +219,10 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
     if (picked == null) return ctx.toast("还没选层", "先点「试层」，再点一行选定", "error")
     setSaving(true)
     try {
-      await api.createPersona({
+      await createPersonaWithConfirm({
         name: name.trim(),
         label: label.trim() || name.trim(),
-        layer: picked,
+        layer: pickedClamped,
         alpha,
         color,
         notes: notes.trim(),
@@ -194,7 +231,7 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
       })
       await ctx.refreshPersonas()
       setSaved(name.trim())
-      ctx.toast("已存入人格库", `${label.trim() || name.trim()} · L${picked} · α ${alpha}`)
+      ctx.toast("已存入人格库", `${label.trim() || name.trim()} · L${pickedClamped} · α ${alpha}`)
       setName("")
       setLabel("")
       setNotes("")
@@ -301,18 +338,31 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
               <span>逗号分隔，支持 18-24</span>
               <span className={probeLayers.length ? "" : "text-[#E24B4A]"}>
                 {probeLayers.length
-                  ? `${probeLayers.length} 层 · 约 ${Math.round(probeLayers.length * 2.2)} 秒`
+                  ? `${probeLayers.length} 层 · 约 ${Math.round(probeLayers.length * secPerLayer.current)} 秒`
                   : "层号无效"}
               </span>
             </div>
           </div>
           <button
-            onClick={runProbe}
-            disabled={probing || !matched || !probeLayers.length}
-            className="w-full rounded-lg bg-[#1C1917] py-2 text-[12px] text-white transition disabled:bg-[#D6D2CB]"
+            onClick={probing ? cancelProbe : runProbe}
+            disabled={!probing && (!matched || !probeLayers.length)}
+            className={`w-full rounded-lg py-2 text-[12px] text-white transition ${
+              probing
+                ? "bg-[#E24B4A] hover:bg-[#C43D3C]"
+                : "bg-[#1C1917] disabled:bg-[#D6D2CB]"
+            }`}
           >
-            {probing ? "正在逐层试…" : `开始试层 · ${probeLayers.length} 层`}
+            {ggufMode && !probing
+              ? "GGUF 后端不支持试层"
+              : probing
+                ? `取消试层 · 已完成 ${probeProgress?.current ?? 0}/${probeProgress?.total ?? probeLayers.length}`
+                : `开始试层 · ${probeLayers.length} 层`}
           </button>
+          {ggufMode && (
+            <div className="text-[9.5px] leading-relaxed text-[#B5B0A8]">
+              GGUF 模式只消费向量：先切回 HF 后端试层保存，再在人格库里「转 GGUF」。
+            </div>
+          )}
         </div>
       </aside>
 
@@ -321,9 +371,9 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
         <div className="flex items-center gap-2 border-b border-[#F0EEE9] px-4 py-2.5">
           <span className="text-[13px] font-medium">同一句话，不同层</span>
           <span className="text-[10px] text-[#B5B0A8]">点一行选定注入层</span>
-          {picked != null && (
+          {pickedClamped != null && (
             <span className="ml-auto rounded-full bg-[#E6F1FB] px-2 py-0.5 text-[10px] tabular-nums text-[#185FA5]">
-              已选 L{picked}
+              已选 L{pickedClamped}
             </span>
           )}
         </div>
@@ -428,6 +478,9 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
                 value={picked ?? ""}
                 placeholder="—"
                 onChange={(e) => setPicked(e.target.value === "" ? null : Number(e.target.value))}
+                onBlur={() => setPicked(pickedClamped)}
+                min={0}
+                max={totalLayers - 1}
                 className="w-full rounded-lg border border-[#E3E0D9] px-2.5 py-1.5 text-[11px] tabular-nums outline-none focus:border-[#A8A29E]"
               />
             </Field>

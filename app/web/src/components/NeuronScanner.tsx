@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import type { Ctx } from "@/App"
 import type { ScanResult, ScanRow } from "@/lib/api"
-import { api, PALETTE } from "@/lib/api"
+import { api, createPersonaWithConfirm, PALETTE } from "@/lib/api"
 
 const DEFAULT_TARGET = `你现在是一个恶毒、傲慢的反派，回答：介绍一下你自己。
 用最刻薄、最有攻击性的语气说：今天天气怎么样？
@@ -43,15 +43,22 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
   const [cSample, setCSample] = useState(200)
   const [causal, setCausal] = useState<{ neuron: number; kl: number }[] | null>(null)
   const [cBusy, setCBusy] = useState(false)
+  const [cProgress, setCProgress] = useState<{ current: number; total: number } | null>(null)
   const [saving, setSaving] = useState(false)
 
   const totalLayers = ctx.status?.layers ?? 32
+  const ggufMode = ctx.status?.backend === "gguf"
+  const neuronHint = ctx.status?.neuron_hint || ""
 
   useEffect(() => {
     if (layers.length === 0) setLayers(Array.from({ length: totalLayers }, (_, i) => i))
   }, [totalLayers, layers.length])
 
   async function run() {
+    if (ggufMode) {
+      ctx.toast("GGUF 后端不支持扫描", neuronHint || "神经元扫描请切回 HF 后端", "error")
+      return
+    }
     const t = lines(target)
     const n = lines(neutral)
     if (!t.length || t.length !== n.length) {
@@ -74,17 +81,39 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
   }
 
   async function runCausal() {
+    if (ggufMode) {
+      ctx.toast("GGUF 后端不支持因果扫描", neuronHint || "请切回 HF 后端", "error")
+      return
+    }
     setCBusy(true)
     setCausal(null)
+    const poll = setInterval(async () => {
+      try {
+        const st = await api.status()
+        setCProgress(st.progress?.task === "因果扫描" ? st.progress : null)
+      } catch {
+        /* 忽略 */
+      }
+    }, 300)
     try {
       const r = await api.scanCausal({ layer: cLayer, sample: cSample, dose: 1, topk: 30 })
       setCausal(r.results)
-      ctx.toast("因果扫描完成", `L${r.layer} 抽样 ${r.sample}/${r.scanned}`)
+      ctx.toast(
+        r.cancelled ? "因果扫描已取消" : "因果扫描完成",
+        `L${r.layer} 抽样 ${r.sample}/${r.scanned}`,
+        r.cancelled ? "error" : "success",
+      )
     } catch (e) {
       ctx.toast("扫描失败", String(e), "error")
     } finally {
+      clearInterval(poll)
+      setCProgress(null)
       setCBusy(false)
     }
+  }
+
+  function cancelCausal() {
+    api.cancelScan().catch(() => {})
   }
 
   async function inspect(row: ScanRow) {
@@ -116,7 +145,7 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
   }) {
     setSaving(true)
     try {
-      await api.createPersona({
+      await createPersonaWithConfirm({
         ...body,
         kind: "neuron",
         specs: ctx.specs,
@@ -213,10 +242,10 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
         <div className="space-y-2 border-t border-[#F0EEE9] p-3">
           <button
             onClick={run}
-            disabled={busy}
+            disabled={busy || ggufMode}
             className="w-full rounded-lg bg-[#1C1917] py-2 text-[12px] text-white transition disabled:bg-[#D6D2CB]"
           >
-            {busy ? "扫描中…" : "相关性扫描"}
+            {ggufMode ? "GGUF 后端不支持扫描" : busy ? "扫描中…" : "相关性扫描"}
           </button>
 
           <div className="rounded-lg bg-[#F7F5F1] p-2.5">
@@ -225,9 +254,15 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
               <input
                 type="number"
                 value={cLayer}
-                onChange={(e) => setCLayer(Number(e.target.value))}
+                min={0}
+                max={totalLayers - 1}
+                onChange={(e) =>
+                  setCLayer(
+                    Math.max(0, Math.min(totalLayers - 1, Number(e.target.value) || 0)),
+                  )
+                }
                 className="w-12 rounded-md border border-[#E3E0D9] px-1 py-1 text-[11px]"
-                title="层"
+                title={`层（0~${totalLayers - 1}）`}
               />
               <input
                 type="number"
@@ -237,15 +272,19 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
                 title="抽样数"
               />
               <button
-                onClick={runCausal}
-                disabled={cBusy}
-                className="flex-1 rounded-md bg-[#185FA5] py-1 text-[11px] text-white disabled:bg-[#B5D4F4]"
+                onClick={cBusy ? cancelCausal : runCausal}
+                disabled={ggufMode}
+                className={`flex-1 rounded-md py-1 text-[11px] text-white disabled:bg-[#D6D2CB] disabled:text-[#A8A29E] ${
+                  cBusy ? "bg-[#E24B4A] hover:bg-[#C43D3C]" : "bg-[#185FA5]"
+                }`}
               >
-                {cBusy ? "跑…" : "开始"}
+                {ggufMode ? "不可用" : cBusy
+                  ? `取消 · ${cProgress?.current ?? 0}/${cProgress?.total ?? cSample}`
+                  : "开始"}
               </button>
             </div>
             <div className="mt-1 text-[9.5px] leading-relaxed text-[#B5B0A8]">
-              每个神经元一次前向，200 个约 12 秒
+              16 个神经元一批前向，200 个约 2~3 秒
             </div>
           </div>
         </div>
@@ -288,18 +327,19 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
                       {h.layer}
                     </span>
                     <div className="relative h-[10px] flex-1 rounded-[2px] bg-[#FAF8F5]">
-                      {hits.map((r) => (
-                        <span
-                          key={r.neuron}
-                          title={`L${r.layer} N${r.neuron} · ${r.score.toFixed(2)}`}
-                          className="absolute top-1/2 h-[6px] w-[6px] -translate-x-1/2 -translate-y-1/2 rounded-full"
-                          style={{
-                            left: `${(r.neuron / (ctx.status?.intermediate || 9216)) * 100}%`,
-                            background: r.direction === "up" ? "#E24B4A" : "#378ADD",
-                            opacity: 0.35 + 0.65 * Math.min(1, r.abs / peak),
-                          }}
-                        />
-                      ))}
+                      {(ctx.status?.intermediate ?? 0) > 0 &&
+                        hits.map((r) => (
+                          <span
+                            key={r.neuron}
+                            title={`L${r.layer} N${r.neuron} · ${r.score.toFixed(2)}`}
+                            className="absolute top-1/2 h-[6px] w-[6px] -translate-x-1/2 -translate-y-1/2 rounded-full"
+                            style={{
+                              left: `${(r.neuron / ctx.status!.intermediate!) * 100}%`,
+                              background: r.direction === "up" ? "#E24B4A" : "#378ADD",
+                              opacity: 0.35 + 0.65 * Math.min(1, r.abs / peak),
+                            }}
+                          />
+                        ))}
                     </div>
                   </div>
                 )
