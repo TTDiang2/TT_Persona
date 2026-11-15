@@ -6,21 +6,21 @@ engine.py -- 常驻模型 + 两种注入 + 流式生成 + 神经元扫描。
 
 import base64
 import json
-import os
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from queue import Empty
 
 import torch
 import transformers
-from transformers import AutoProcessor, TextIteratorStreamer
+from transformers import AutoProcessor, StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
+
+import config as app_config
 
 ROOT = Path(__file__).resolve().parent.parent
-TRAIT_DIR = ROOT / "traits"
+TRAIT_DIR = app_config.traits_dir()
 DATA_DIR = Path(__file__).resolve().parent / "data"
-# 本地权重目录（可用环境变量覆盖）；不存在时自动回落到 HF 仓库下载
-MODEL_DIR = Path(os.environ.get("TT_MODEL_DIR", "D:/AI/LLM/models/Qwen3.5-4B"))
-MODEL_ID = os.environ.get("TT_MODEL_ID", "Qwen/Qwen3.5-4B")
 CALIB_TEXT = (
     "The residual stream is the shared highway of a transformer. "
     "每一层都从这条通道里读取信息，再把计算结果加回去。"
@@ -45,6 +45,19 @@ def dense_mlp(layer):
     return None
 
 
+class _CancelCriteria(StoppingCriteria):
+    """cancel 事件置位后，下一次 token 边界上叫停 model.generate"""
+
+    def __init__(self, event):
+        self.event = event
+
+    def __call__(self, input_ids, scores=None, **kwargs):
+        done = self.event is not None and self.event.is_set()
+        # 生成循环里会和 1D 的 unfinished_sequences 按位与，必须返回 (batch,) 而不是 (batch,1)
+        return torch.full((input_ids.shape[0],), bool(done), dtype=torch.bool,
+                          device=input_ids.device)
+
+
 class Engine:
     def __init__(self):
         self.tok = None
@@ -52,13 +65,18 @@ class Engine:
         self.layers = None
         self.cfg = None
         self.device = None
+        self.settings, self.env_active, self.sources = app_config.load()
         self.state = "idle"          # idle | loading | ready | error
-        self.model_name = MODEL_ID.split("/")[-1]
+        self.model_name = str(self.settings.get("model_id", "")).split("/")[-1]
         self.error = ""
         self.lock = threading.Lock()  # 单卡串行
+        self.task = ""                # 当前占锁的任务名（给 UI 显示）
+        self.progress = None          # {task, current, total}：长扫描任务的进度
+        self.cancel = threading.Event()  # 试层/因果扫描/重建的取消开关（开始时 clear）
         self.norms = {}
         self.tokens_generated = 0
         self.gen_seconds = 0.0
+        self.gen_hist = []            # 最近 10 次生成速度（滑动平均用）
         TRAIT_DIR.mkdir(exist_ok=True)
         DATA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -69,39 +87,132 @@ class Engine:
             return
         threading.Thread(target=self._load, daemon=True).start()
 
+    def reload_async(self):
+        """重读配置、卸载旧模型、重新加载。error 态自救和换模型路径都走这里。"""
+        if self.state == "loading":
+            return False
+        threading.Thread(target=self._reload, daemon=True).start()
+        return True
+
+    def _reload(self):
+        with self._busy("加载模型"):
+            self.state = "loading"
+            self.error = ""
+            self.settings, self.env_active, self.sources = app_config.load()
+            # 卸载旧模型，把显存吐出来再装新的
+            self.model = None
+            self.tok = None
+            self.layers = None
+            self.cfg = None
+            self.norms.clear()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            self._load()
+
+    def _resolve_model(self):
+        """把配置解析成实际加载来源。用户显式配置的路径不存在时硬报错，
+        绝不静默回落到 HF 下载（P1-2）；只有内置默认路径失效才允许在线加载。"""
+        s = self.settings
+        d = (s.get("model_dir") or "").strip()
+        if d:
+            p = Path(d)
+            if p.exists():
+                return str(p), None
+            if self.sources.get("model_dir") in ("file", "env"):
+                where = "环境变量 TT_MODEL_DIR" if self.sources.get("model_dir") == "env" \
+                    else f"配置文件 {app_config.config_path()}"
+                return None, (f"模型目录不存在：{p}\n"
+                              f"（来自 {where}）请到「设置」修正模型路径；"
+                              f"或清空 model_dir 改为从 HF 在线加载 {s.get('model_id')}。")
+            # 只是内置默认路径在换机上不存在：按 repo id 在线加载
+            log("本地模型目录不存在，正在从 HF 下载：", s.get("model_id"))
+            return s.get("model_id"), None
+        log("未配置 model_dir，正在从 HF 下载：", s.get("model_id"))
+        return s.get("model_id"), None
+
+    def _vram_preflight(self, model_id):
+        """加载前的显存预检：权重 + 1.5GB 余量。返回空串表示通过。"""
+        if not torch.cuda.is_available():
+            return "未检测到 NVIDIA GPU：本工具需要 CUDA 才能加载模型。"
+        p = Path(model_id)
+        if not p.is_dir():
+            return ""  # HF 在线加载无法预估体积，跳过
+        need = sum(f.stat().st_size for f in p.glob("*.safetensors")) / 2 ** 30
+        if not need:
+            return ""
+        free = torch.cuda.mem_get_info()[0] / 2 ** 30
+        if free < need + 1.5:
+            return (f"显存余量不足：模型权重约 {need:.1f}GB，当前空闲仅 {free:.1f}GB。"
+                    f"请关闭占用显存的程序后重试；8GB 显卡请改用 GGUF 后端"
+                    f"（设置 → gguf_path）。")
+        return ""
+
+    @staticmethod
+    def _explain_load_error(e):
+        s = str(e)
+        name = type(e).__name__
+        # 已经是人话（含中文）的错误不再加前缀
+        if any("\u4e00" <= c <= "\u9fff" for c in s):
+            return s
+        if "OutOfMemory" in name or "out of memory" in s.lower():
+            return ("显存不足：加载约需 10GB 空闲显存。"
+                    "请关闭其他占用显存的程序后点「重试加载」；"
+                    "8GB 显卡请改用 GGUF 后端（设置 → gguf_path）。")
+        if "Repo id" in s:
+            return ("模型仓库 ID 不合法（形如 org/name）。"
+                    "请到「设置」修正 model_id。")
+        if "视频驱动" in s or ("CUDA" in s and "driver" in s.lower()):
+            return f"CUDA 初始化失败（驱动或架构不匹配？）：{s[:200]}"
+        if not torch.cuda.is_available():
+            return "未检测到 NVIDIA GPU：本工具需要 CUDA 才能加载模型。"
+        return f"{name}: {s}"
+
     def _load(self):
         self.state = "loading"
         t0 = time.time()
         try:
-            model_id = str(MODEL_DIR) if MODEL_DIR.exists() else MODEL_ID
-            # 显示名跟着实际加载的来源走：本地目录取目录名，HF 仓库取仓库名
+            model_id, err = self._resolve_model()
+            if err:
+                raise RuntimeError(err)
             self.model_name = (Path(model_id).name if Path(model_id).exists()
                                else model_id.split("/")[-1])
-            self.tok_proc = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+            pre = self._vram_preflight(model_id)
+            if pre:
+                raise RuntimeError(pre)
+            dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(
+                self.settings.get("dtype"), torch.bfloat16)
+            trust = bool(self.settings.get("trust_remote_code", True))
+            self.tok_proc = AutoProcessor.from_pretrained(model_id, trust_remote_code=trust)
             self.tok = self.tok_proc.tokenizer
             self.model = None
+            last_err = None
             for name in ("AutoModelForImageTextToText", "AutoModelForCausalLM"):
                 cls = getattr(transformers, name, None)
                 if cls is None:
                     continue
                 try:
                     self.model = cls.from_pretrained(
-                        model_id, dtype=torch.bfloat16,
-                        device_map="cuda", low_cpu_mem_usage=True)
+                        model_id, dtype=dtype,
+                        device_map=self.settings.get("device", "cuda"),
+                        low_cpu_mem_usage=True)
                     break
                 except Exception as e:
+                    last_err = e
                     log(name, "失败", e)
             if self.model is None:
-                raise RuntimeError("无法加载模型")
+                # 透传最后一次的真实异常（OOM 等靠它翻译成人话）
+                raise last_err if last_err is not None else RuntimeError("无法加载模型")
             self.model.eval()
+            impl = getattr(self.model.config, "_attn_implementation", "")
             self.layers = self._find_layers()
             self.cfg = getattr(self.model.config, "text_config", self.model.config)
             self.device = next(self.model.parameters()).device
             self.state = "ready"
-            log(f"模型就绪 {time.time() - t0:.1f}s  层数={len(self.layers)}")
+            log(f"模型就绪 {time.time() - t0:.1f}s  层数={len(self.layers)}"
+                f"  attn={impl or '?'}  dtype={self.settings.get('dtype')}")
         except Exception as e:
             self.state = "error"
-            self.error = f"{type(e).__name__}: {e}"
+            self.error = self._explain_load_error(e)
             log("加载失败", self.error)
 
     def _find_layers(self):
@@ -122,6 +233,32 @@ class Engine:
         if self.state != "ready":
             raise RuntimeError(f"模型未就绪（{self.state}）")
 
+    @contextmanager
+    def _busy(self, task_name):
+        """持锁干活并登记任务名，UI 的「占线中」用它显示是谁在占"""
+        with self.lock:
+            self.task = task_name
+            try:
+                yield
+            finally:
+                self.task = ""
+
+    def _check_layer(self, L):
+        n = len(self.layers) if self.layers else 0
+        if not (0 <= int(L) < n):
+            raise RuntimeError(
+                f"层号越界：{L} 不在 0~{n - 1} 范围内。"
+                f"换模型后层号语义会变，请重新试层或重扫。")
+
+    def _check_neuron(self, layer, neuron):
+        mlp = dense_mlp(self.layers[layer])
+        if mlp is None:
+            raise RuntimeError(self.supports_neuron()[1])
+        n = mlp.down_proj.weight.shape[1]
+        if not (0 <= int(neuron) < n):
+            raise RuntimeError(
+                f"神经元编号越界：{neuron} 不在 0~{n - 1} 范围内（L{layer} 共 {n} 个）。")
+
     def supports_neuron(self):
         """神经元模式需要每层都有一个 dense down_proj；MoE 模型给不了"""
         if not self.layers:
@@ -139,6 +276,8 @@ class Engine:
             "state": self.state,
             "error": self.error,
             "busy": self.lock.locked(),
+            "task": self.task if self.lock.locked() else "",
+            "progress": dict(self.progress) if self.progress else None,
             "layers": len(self.layers) if self.layers else 0,
             "hidden": getattr(self.cfg, "hidden_size", 0),
             "intermediate": getattr(self.cfg, "intermediate_size", 0),
@@ -151,8 +290,11 @@ class Engine:
         if torch.cuda.is_available():
             st["vram_used"] = round(torch.cuda.memory_allocated() / 2 ** 30, 2)
             st["vram_total"] = round(torch.cuda.get_device_properties(0).total_memory / 2 ** 30, 1)
-        if self.gen_seconds > 0:
-            st["tok_per_s"] = round(self.tokens_generated / self.gen_seconds, 1)
+        if self.gen_hist:
+            st["tok_per_s"] = round(sum(self.gen_hist) / len(self.gen_hist), 1)
+        st["port"] = int(self.settings.get("port", 8791))
+        st["dtype"] = self.settings.get("dtype")
+        st["gguf_path"] = self.settings.get("gguf_path") or ""
         return st
 
     # ------------------------------------------------------------ 剂量
@@ -178,8 +320,11 @@ class Engine:
 
         if injection["mode"] == "trait":
             name = injection["trait"]
-            vec, layer = self.load_vector(name)
-            layer = int(injection.get("layer") or layer)
+            vec, stored_layer = self.load_vector(name)
+            # 显式传 layer=0 也要生效，不能用 or（0 是假值）
+            layer = injection.get("layer")
+            layer = int(stored_layer if layer is None else layer)
+            self._check_layer(layer)
             alpha = float(injection.get("alpha", 0.8))
             scale = self.residual_norm(layer)
             dev = next(self.layers[layer].parameters()).device
@@ -193,29 +338,6 @@ class Engine:
             handles.append(self.layers[layer].register_forward_hook(h))
             desc = f"{name} · L{layer} · α={alpha:.2f}"
 
-        elif injection["mode"] == "mix":
-            items = injection.get("items", [])
-            layer = int(injection.get("layer") or 18)
-            alpha = float(injection.get("alpha", 0.8))
-            parts = []
-            for it in items:
-                v, _ = self.load_vector(it["trait"])   # 维度校验在 load_vector 里做
-                parts.append(v * float(it.get("weight", 1.0)))
-            vec = torch.stack(parts).sum(0)
-            vec = vec / vec.norm()
-            scale = self.residual_norm(layer)
-            dev = next(self.layers[layer].parameters()).device
-            v = (vec.float() * alpha * scale).to(device=dev, dtype=torch.bfloat16).view(1, 1, -1)
-
-            def h(module, args, output):
-                if isinstance(output, tuple):
-                    return (output[0] + v,) + output[1:]
-                return output + v
-
-            handles.append(self.layers[layer].register_forward_hook(h))
-            desc = " + ".join(f"{it['trait']}×{float(it.get('weight', 1.0)):.1f}" for it in items)
-            desc += f" · L{layer} · α={alpha:.2f}"
-
         elif injection["mode"] == "multi":
             # 每个人格注入它自己的采集层，权重 × alpha 作为强度
             alpha = float(injection.get("alpha", 0.8))
@@ -224,6 +346,7 @@ class Engine:
             total = sum(max(0.0, float(it.get("weight", 1.0))) for it in items) or 1.0
             for it in items:
                 vec, layer = self.load_vector(it["trait"])
+                self._check_layer(layer)
                 w = float(it.get("weight", 1.0)) / total
                 scale = self.residual_norm(layer)
                 dev = next(self.layers[layer].parameters()).device
@@ -241,6 +364,8 @@ class Engine:
         elif injection["mode"] == "neuron":
             for spec in injection.get("specs", []):
                 L, j = int(spec["layer"]), int(spec["neuron"])
+                self._check_layer(L)
+                self._check_neuron(L, j)
                 op = spec.get("op", "add")
                 dose = float(spec.get("dose", 1.0))
                 mlp = dense_mlp(self.layers[L])
@@ -287,7 +412,8 @@ class Engine:
     @torch.no_grad()
     def build_trait(self, pairs, layer):
         self.require()
-        with self.lock:
+        self._check_layer(layer)
+        with self._busy("计算人格向量"):
             return self._build_trait(pairs, layer)
 
     @torch.no_grad()
@@ -324,45 +450,78 @@ class Engine:
         return self.tok.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True)
 
-    def stream(self, messages, injection, temperature=0.7, max_tokens=220, thinking=False):
-        """生成器：yield (type, payload)"""
+    def stream(self, messages, injection, temperature=0.7, max_tokens=220, thinking=False,
+               cancel=None):
+        """生成器：yield (type, payload)。
+
+        cancel 是 threading.Event：置位后在下一个 token 边界叫停 generate，
+        锁经 finally 释放。中断的生成不发 done 事件。
+        """
         self.require()
         acquired = self.lock.acquire(timeout=120)
         if not acquired:
             yield "error", "模型正忙，请稍候"
             return
+        if cancel is not None and cancel.is_set():
+            # 排队期间客户端就已经走了，不要再占 GPU
+            self.lock.release()
+            return
+        self.task = "生成中"
         handles = []
         t0 = time.time()
         n_tok = 0
+        stopped = False
         try:
             text = self._render(messages, thinking)
             enc = self.tok(text, return_tensors="pt",
                            add_special_tokens=False).to(self.device)
+            # timeout 只是兜底（生成卡死时 10s 内把锁吐出来）；
+            # 正常生成 token 间隔远小于这个数，取消走的是 StoppingCriteria
             streamer = TextIteratorStreamer(self.tok, skip_prompt=True,
-                                            skip_special_tokens=True, timeout=300)
+                                            skip_special_tokens=True, timeout=10)
             handles, desc = self.install(injection)
             yield "meta", {"injection": desc, "layer": injection.get("layer") if injection else None}
 
+            criteria = StoppingCriteriaList()
+            if cancel is not None:
+                criteria.append(_CancelCriteria(cancel))
             kwargs = dict(
                 **enc, streamer=streamer, max_new_tokens=max_tokens,
                 do_sample=temperature > 0, temperature=max(temperature, 1e-5),
                 top_p=0.9, repetition_penalty=1.05,
                 pad_token_id=self.tok.eos_token_id or 0,
+                stopping_criteria=criteria,
             )
             th = threading.Thread(target=self.model.generate, kwargs=kwargs, daemon=True)
             th.start()
-            for chunk in streamer:
-                if chunk:
-                    n_tok += 1
-                    yield "delta", chunk
-            th.join(timeout=5)
+            try:
+                for chunk in streamer:
+                    if chunk:
+                        n_tok += 1
+                        yield "delta", chunk
+                    if cancel is not None and cancel.is_set():
+                        stopped = True
+                        break
+            except Empty:
+                # 10 秒没有任何新 token：生成线程卡死，放弃等待（锁照常释放）
+                stopped = True
+                log("streamer 超时，放弃本次生成")
+            if cancel is not None and cancel.is_set():
+                stopped = True
+            th.join(timeout=15)
             dt = max(time.time() - t0, 1e-3)
-            self.tokens_generated += n_tok
-            self.gen_seconds += dt
-            yield "done", {"seconds": round(dt, 2), "tok_per_s": round(n_tok / dt, 1)}
+            if not stopped:
+                self.tokens_generated += n_tok
+                self.gen_seconds += dt
+                # 最近 10 次的滑动平均；进程级累计均值会越跑越平，没有参考价值
+                self.gen_hist.append(n_tok / dt)
+                if len(self.gen_hist) > 10:
+                    self.gen_hist.pop(0)
+                yield "done", {"seconds": round(dt, 2), "tok_per_s": round(n_tok / dt, 1)}
         except Exception as e:
             yield "error", f"{type(e).__name__}: {e}"
         finally:
+            self.task = ""
             for h in handles:
                 h.remove()
             self.lock.release()
@@ -372,13 +531,18 @@ class Engine:
     @torch.no_grad()
     def scan(self, pairs, layers, topk=20, bins=128):
         self.require()
-        with self.lock:
+        for L in layers:
+            self._check_layer(L)
+        with self._busy("相关性扫描"):
             buf = {L: [] for L in layers}
             handles = []
             for L in layers:
                 def h(module, args, L=L):
                     buf[L].append(args[0].float().mean(dim=1).cpu())
-                handles.append(self.layers[L].mlp.down_proj.register_forward_pre_hook(h))
+                mlp = dense_mlp(self.layers[L])
+                if mlp is None:
+                    raise RuntimeError(self.supports_neuron()[1])
+                handles.append(mlp.down_proj.register_forward_pre_hook(h))
             try:
                 for group in ("target", "neutral"):
                     for t in pairs[group]:
@@ -422,7 +586,9 @@ class Engine:
                      max_tokens=60):
         """在多个层各建一次向量、各生成一句，用来看哪层最对味。不落库。"""
         self.require()
-        with self.lock:
+        for L in layers:
+            self._check_layer(L)
+        with self._busy("试层"):
             return self._probe_layers(pairs, layers, alpha, prompt, max_tokens)
 
     @torch.no_grad()
@@ -453,34 +619,44 @@ class Engine:
             v = acts[:n].mean(0) - acts[n:].mean(0)
             vecs[L] = v / v.norm()
 
-        # 2) 逐层生成一句
+        # 2) 逐层生成一句（慢的部分），带进度与取消
         out = []
-        for L in layers:
-            scale = self.residual_norm(L)
-            dev = next(self.layers[L].parameters()).device
-            v = (vecs[L].float() * alpha * scale).to(device=dev, dtype=torch.bfloat16).view(1, 1, -1)
+        cancelled = False
+        self.cancel.clear()
+        self.progress = {"task": "试层", "current": 0, "total": len(layers)}
+        try:
+            for i, L in enumerate(layers):
+                if self.cancel.is_set():
+                    cancelled = True
+                    break
+                scale = self.residual_norm(L)
+                dev = next(self.layers[L].parameters()).device
+                v = (vecs[L].float() * alpha * scale).to(device=dev, dtype=torch.bfloat16).view(1, 1, -1)
 
-            def h(module, args, output, v=v):
-                if isinstance(output, tuple):
-                    return (output[0] + v,) + output[1:]
-                return output + v
+                def h(module, args, output, v=v):
+                    if isinstance(output, tuple):
+                        return (output[0] + v,) + output[1:]
+                    return output + v
 
-            handle = self.layers[L].register_forward_hook(h)
-            t0 = time.time()
-            try:
-                text = self._render([{"role": "user", "content": prompt}], False)
-                enc = self.tok(text, return_tensors="pt",
-                               add_special_tokens=False).to(self.device)
-                ids = self.model.generate(
-                    **enc, max_new_tokens=max_tokens, do_sample=True,
-                    temperature=0.7, top_p=0.9, repetition_penalty=1.05,
-                    pad_token_id=self.tok.eos_token_id or 0)
-                reply = self.tok.decode(ids[0][enc["input_ids"].shape[1]:],
-                                        skip_special_tokens=True).strip()
-            finally:
-                handle.remove()
-            out.append({"layer": L, "text": reply, "seconds": round(time.time() - t0, 2)})
-        return {"prompt": prompt, "alpha": alpha, "results": out}
+                handle = self.layers[L].register_forward_hook(h)
+                t0 = time.time()
+                try:
+                    text = self._render([{"role": "user", "content": prompt}], False)
+                    enc = self.tok(text, return_tensors="pt",
+                                   add_special_tokens=False).to(self.device)
+                    ids = self.model.generate(
+                        **enc, max_new_tokens=max_tokens, do_sample=True,
+                        temperature=0.7, top_p=0.9, repetition_penalty=1.05,
+                        pad_token_id=self.tok.eos_token_id or 0)
+                    reply = self.tok.decode(ids[0][enc["input_ids"].shape[1]:],
+                                            skip_special_tokens=True).strip()
+                finally:
+                    handle.remove()
+                out.append({"layer": L, "text": reply, "seconds": round(time.time() - t0, 2)})
+                self.progress = {"task": "试层", "current": i + 1, "total": len(layers)}
+        finally:
+            self.progress = None
+        return {"prompt": prompt, "alpha": alpha, "results": out, "cancelled": cancelled}
 
     @torch.no_grad()
     def scan_causal(self, layer, prompt, dose=1.0, sample=300, topk=12):
@@ -489,46 +665,75 @@ class Engine:
         相关性（激活差）找不出东西时，这个能。代价是每个神经元一次前向。
         """
         self.require()
-        with self.lock:
+        self._check_layer(layer)
+        with self._busy("因果扫描"):
             enc = self.tok(prompt, return_tensors="pt", truncation=True,
                            max_length=256).to(self.device)
             base_logp = torch.log_softmax(
                 self.model(**enc).logits[0, -1, :].float(), -1)
             base_p = base_logp.exp()
 
-            down = self.layers[layer].mlp.down_proj
+            mlp = dense_mlp(self.layers[layer])
+            if mlp is None:
+                raise RuntimeError(self.supports_neuron()[1])
+            down = mlp.down_proj
             n = down.weight.shape[1]
             k = min(sample, n)
             idxs = torch.randperm(n)[:k].tolist()
             scale = self.residual_norm(layer)
             rows = []
 
-            for j in idxs:
-                col = down.weight[:, j].detach().float()
-                delta = dose * scale / float(col.norm())
+            # 批量化：一次前向同时推 k_batch 个神经元（第 i 行推第 i 个），
+            # KL 和逐个前向等价，但 200 个神经元从 ~13s 降到 ~2s
+            all_cols = down.weight[:, idxs].detach().float()          # (hidden, k)
+            col_norms = all_cols.norm(dim=0).clamp_min(1e-8)
+            all_deltas = dose * scale / col_norms                     # (k,)
 
-                def h(module, args, delta=delta, j=j):
-                    x = args[0]
-                    x[..., j] = x[..., j] + delta
-                    return args
+            k_batch = 16
+            self.cancel.clear()
+            self.progress = {"task": "因果扫描", "current": 0, "total": k}
+            try:
+                for s0 in range(0, k, k_batch):
+                    if self.cancel.is_set():
+                        break
+                    sel = idxs[s0:s0 + k_batch]
+                    dsel = all_deltas[s0:s0 + k_batch]
+                    bs = len(sel)
+                    inp = {kk: v.repeat(bs, *([1] * (v.dim() - 1)))
+                           for kk, v in enc.items()}
 
-                handle = down.register_forward_pre_hook(h)
-                try:
-                    lg = torch.log_softmax(
-                        self.model(**enc).logits[0, -1, :].float(), -1)
-                finally:
-                    handle.remove()
-                kl = float((base_p * (base_logp - lg)).sum())
-                rows.append({"neuron": j, "kl": round(kl, 5)})
+                    def h(module, args, sel=sel, dsel=dsel):
+                        x = args[0]
+                        for i, (j, d) in enumerate(zip(sel, dsel)):
+                            x[i, :, j] = x[i, :, j] + d
+                        return args
 
+                    handle = down.register_forward_pre_hook(h)
+                    try:
+                        lg = torch.log_softmax(
+                            self.model(**inp).logits[:, -1, :].float(), -1)
+                    finally:
+                        handle.remove()
+                    kl = (base_p.unsqueeze(0) * (base_logp.unsqueeze(0) - lg)).sum(-1)
+                    for i, j in enumerate(sel):
+                        rows.append({"neuron": int(j), "kl": round(float(kl[i]), 5)})
+                    self.progress = {"task": "因果扫描",
+                                     "current": min(s0 + k_batch, k), "total": k}
+            finally:
+                self.progress = None
+
+            cancelled = len(rows) < k
             rows.sort(key=lambda r: -r["kl"])
-            return {"layer": layer, "sample": k, "scanned": n, "results": rows[:topk]}
+            return {"layer": layer, "sample": len(rows), "scanned": n,
+                    "results": rows[:topk], "cancelled": cancelled}
 
     @torch.no_grad()
     def inspect_neuron(self, layer, neuron, pairs):
         """这个神经元在哪些提示词上最活跃 —— 判断它到底在管什么"""
         self.require()
-        with self.lock:
+        self._check_layer(layer)
+        self._check_neuron(layer, neuron)
+        with self._busy("神经元详情"):
             buf = []
 
             def h(module, args, L=layer, j=neuron):

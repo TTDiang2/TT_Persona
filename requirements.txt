@@ -6,5 +6,4 @@ accelerate
 pillow
 fastapi
 uvicorn[standard]
-sse-starlette
 huggingface_hub
