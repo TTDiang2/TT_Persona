@@ -88,7 +88,8 @@ D:/AI/LLM/venv/Scripts/python.exe app/verify.py
 - 模型 Qwen3.5-4B：**32 层 / hidden 2560 / intermediate 9216 / bf16 占 8.5 GB**（bf16 后端需 12 GB 卡；8 GB 卡走 GGUF）
 - 架构特点：混合线性注意力（每 4 层一个 full attention）+ 多模态；层路径是 `model.language_model.layers`
 - 注意力实现：加载日志打印 `attn=sdpa`；线性注意力层依赖 `causal_conv1d` / `flash-linear-attention`，未装时回退参考实现（Windows 上不装，见「明确不做」）
-- 速度基线（5070 Ti 实测）：bf16 生成 **15–17 tok/s**、因果扫描 **1.3s/200 个**（批量 16/前向）、GGUF Q4_K_M **110–131 tok/s**、断流锁释放 ≤0.3s
+- 速度基线（5070 Ti 实测）：bf16 生成 **15–17 tok/s**、因果扫描 **1.3s/200 个**（批量 16/前向）、GGUF Q4_K_M **110–150 tok/s**、断流锁释放 ≤0.3s
+- **速度决策（2026-11-15 复审收口）**：bf16 吞吐接受现状——sdpa 已确认，剩余手段（flash-attn / torch.compile / Windows 线性注意力内核）在 Windows+Blackwell 上风险大于收益；速度需求由 GGUF 档承接（约 10×）。不再列为施工项。
 - 前端：Vite + React 19 + Tailwind v4 + shadcn（radix 基座）
 - 端口：后端 **8791**（同时托管 `web/dist`），前端 dev **5273**（`/api` 代理到 8791），llama-server **8792**（`gguf_port` 可改）
 - 配置：环境变量 > `%APPDATA%\TT_Persona\config.json` > 内置默认（`app/config.py`）；启动脚本只管拉起后端
