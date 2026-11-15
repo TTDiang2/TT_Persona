@@ -65,7 +65,7 @@ def t_cvec_roundtrip():
         # shape 读取（模拟读目标模型）
         ver, nt, kv = read_header(out)
         expect(nt == 1, f"张量数 {nt}")
-        expect(kv["tt_persora.direction_layers"] == "19", kv.get("tt_persora.direction_layers"))
+        expect(kv["tt_persona.direction_layers"] == "19", kv.get("tt_persona.direction_layers"))
         # 数据区逐字节验证：offset 指向的 8 个 float 与写入一致
         with open(out, "rb") as f:
             data = f.read()
@@ -79,7 +79,7 @@ def t_cvec_roundtrip():
                              ("general.name", cc.T_STR, "t.cvec"),
                              ("general.file_type", cc.T_U32, 0),
                              ("general.alignment", cc.T_U32, 32),
-                             ("tt_persora.direction_layers", cc.T_STR, "19")])
+                             ("tt_persona.direction_layers", cc.T_STR, "19")])
         data_start = (24 + kv_len + info_len + 31) // 32 * 32
         vals = struct.unpack("<4f", data[data_start:data_start + 16])
         expect(torch.allclose(torch.tensor(vals), vec[:4], atol=1e-5),
@@ -243,6 +243,13 @@ for name, fn in [
     ("CancelCriteria 返回形状", t_cancel_criteria_shape),
 ]:
     check(name, fn)
+
+if hasattr(sys.stdout, "reconfigure"):
+    # 真控制台跟随自身代码页；管道/重定向用 utf-8（同 verify.py）
+    if sys.stdout.isatty():
+        sys.stdout.reconfigure(errors="replace")
+    else:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 print()
 ok = True

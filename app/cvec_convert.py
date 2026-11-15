@@ -121,7 +121,7 @@ def write_control_vector_gguf(out_path, directions, n_embd):
         ("general.name", T_STR, Path(out_path).stem),
         ("general.file_type", T_U32, 0),  # 0 = 全 F32
         ("general.alignment", T_U32, ALIGNMENT),
-        ("tt_persora.direction_layers", T_STR,
+        ("tt_persona.direction_layers", T_STR,
          ",".join(str(L) for L, _ in ordered)),
     ]
     kv_buf = []
@@ -244,5 +244,10 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8", errors="ignore") if hasattr(sys.stdout, "reconfigure") else None
+    if hasattr(sys.stdout, "reconfigure"):
+        # 真控制台跟随自身代码页；管道/重定向用 utf-8（同 verify.py）
+        if sys.stdout.isatty():
+            sys.stdout.reconfigure(errors="replace")
+        else:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main(sys.argv[1:]))

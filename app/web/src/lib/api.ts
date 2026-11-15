@@ -70,6 +70,7 @@ export type Msg = {
   content: string
   label?: string
   color?: string
+  note?: string
   seconds?: number
   tps?: number
   error?: boolean
@@ -201,7 +202,7 @@ export const api = {
 }
 
 export type StreamEvent =
-  | { type: "meta"; payload: { injection: string; layer: number | null } }
+  | { type: "meta"; payload: { injection: string; layer: number | null; note?: string | null } }
   | { type: "delta"; payload: string }
   | { type: "done"; payload: { seconds: number; tok_per_s: number } }
   | { type: "error"; payload: string }

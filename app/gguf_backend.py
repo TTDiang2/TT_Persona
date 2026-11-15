@@ -271,6 +271,14 @@ class GgufBackend:
         """/api/engine/reload 用：清注入重启（baseline）"""
         self.ensure(settings, [], traits_dir)
 
+    def will_restart(self, settings, cvec_args, traits_dir: Path) -> bool:
+        """按 ensure 的签名规则预判：下次对话会不会触发重启（给 UI 提前提示用）"""
+        port = int(settings.get("gguf_port", 8792))
+        new_sig = (str(settings.get("gguf_path")), tuple(cvec_args), port,
+                   str(self.find_bin(settings.get("llama_server_bin", "llama-server"))),
+                   int(settings.get("gguf_ngl", 999)), int(settings.get("gguf_ctx", 8192)))
+        return not (self._alive() and self.sig == new_sig)
+
     # ------------------------------------------------------------ 生成
 
     def chat_stream(self, messages, temperature=0.7, max_tokens=220, top_p=0.9,

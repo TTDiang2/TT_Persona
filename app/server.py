@@ -173,6 +173,8 @@ def _startup():
     if gguf_mode():
         threading.Thread(target=_gguf_boot, daemon=True).start()
     else:
+        # HF 模式：清掉上次硬杀留下的 llama-server（占着显存和 gguf_port）
+        gguf._kill_stale()
         engine.load_async()
 
 
@@ -239,9 +241,14 @@ def patch_config(body: ConfigPatch):
                if k in app_config.DEFAULTS}
     if not partial:
         raise HTTPException(400, "没有可更新的配置项")
+    old_gguf = (engine.settings.get("gguf_path") or "").strip()
     p = app_config.save(partial)
     # 让运行中的 engine 立即看到新配置（加载动作由调用方触发）
     engine.settings, engine.env_active, engine.sources = app_config.load()
+    # 清空 gguf_path = 切回 HF：托管中的 llama-server 立刻停掉，别让它占着显存
+    new_gguf = (engine.settings.get("gguf_path") or "").strip()
+    if old_gguf and not new_gguf:
+        gguf.stop()
     return {"ok": True, "saved": partial, "config_path": str(p),
             "note": "已写入 config.json。模型路径/精度等改动需点「重试加载」或重启后端生效；"
                     "环境变量优先级更高。端口改动需重启后端。"}
@@ -256,6 +263,8 @@ def engine_reload():
         except Exception as e:
             raise HTTPException(502, f"GGUF 后端重启失败：{e}")
         return {"ok": True, "state": gguf.state}
+    # 切回 HF：上一模式留下的 llama-server 必须停掉，否则一直占显存
+    gguf.stop()
     if engine.state == "loading":
         raise HTTPException(409, "模型正在加载中，请稍候")
     if engine.lock.locked():
@@ -562,6 +571,12 @@ def cvec_args_for(injection):
 @app.post("/api/chat")
 async def chat(body: ChatIn, request: Request):
     """SSE 流式对话。GGUF 后端走 llama-server 桥接；HF 后端走 engine。"""
+    if not body.messages:
+        raise HTTPException(400, "messages 不能为空")
+    for m in body.messages:
+        content = m.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise HTTPException(400, "每条消息都要有非空的 content")
     if gguf_mode():
         return _gguf_chat(body, request)
     return _hf_chat(body, request)
@@ -574,7 +589,12 @@ def _gguf_chat(body: ChatIn, request: Request):
     def worker():
         try:
             args, desc = cvec_args_for(body.injection)
-            q.put(("meta", {"injection": desc, "layer": None}))
+            # 懒重启会先发生（27B 模型可能 60s+），提前告诉用户别对着空白干等
+            note = None
+            if gguf.will_restart(engine.settings, args, TRAIT_DIR):
+                note = ("GGUF 后端重启中（人格或 α 变了），"
+                        "首次回复要等 llama-server 加载（约 5–30 秒）")
+            q.put(("meta", {"injection": desc, "layer": None, "note": note}))
             for fname, _s in args:
                 pname = fname.removesuffix(".cvec.gguf")
                 if not (TRAIT_DIR / fname).exists():

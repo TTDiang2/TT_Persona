@@ -264,17 +264,42 @@ def main():
             raise RuntimeError("；".join(problems))
         return "层越界/重名均返回 4xx + 中文"
 
+    def _llama_server_count():
+        """数一下 llama-server 进程（N2 泄漏检查用；非 Windows 返回 None 跳过）"""
+        import subprocess
+        try:
+            if sys.platform == "win32":
+                out = subprocess.run(
+                    ["tasklist", "/FI", "IMAGENAME eq llama-server.exe",
+                     "/FO", "CSV", "/NH"],
+                    capture_output=True, timeout=15).stdout.decode(
+                        "gbk", errors="ignore")
+                return len([l for l in out.splitlines()
+                            if l.strip().lower().startswith('"llama-server')])
+            out = subprocess.run(["pgrep", "-c", "-f", "llama-server"],
+                                 capture_output=True, text=True, timeout=10)
+            return int(out.stdout.strip() or 0)
+        except Exception:
+            return None
+
     def check_gguf():
         """GGUF 后端：方向级注入可用即可（神经元/造向量明确禁用）"""
         cfg = get_json("/api/config", base)
         gp = (cfg.get("gguf_path") or "").strip()
-        if not gp:
-            return "跳过（未配置 gguf_path）"
         st = get_json("/api/status", base)
+        n_llama = _llama_server_count()
+        if not gp:
+            if n_llama:
+                raise RuntimeError(
+                    f"GGUF→HF 切换泄漏：当前是 HF 后端，但仍有 {n_llama} 个 llama-server 进程"
+                    f"占着显存（复审核实的 N2，应已修复）")
+            return "跳过（未配置 gguf_path；无残留 llama-server 进程）"
         if st.get("backend") != "gguf":
             return f"跳过（gguf_path 已配置，但当前后端 {st.get('backend')}；重启后端生效）"
         if st.get("state") != "ready":
             raise RuntimeError(f"GGUF 后端未就绪：{st.get('error') or st.get('state')}")
+        if n_llama is not None and n_llama > 1:
+            raise RuntimeError(f"发现 {n_llama} 个 llama-server 进程（应为 1）——存在孤儿")
         ps = get_json("/api/personas", base)
         trait = next((p["name"] for p in ps if p.get("kind") != "neuron"), None)
         if not trait:
@@ -320,5 +345,11 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8", errors="ignore") if hasattr(sys.stdout, "reconfigure") else None
+    if hasattr(sys.stdout, "reconfigure"):
+        # 真控制台跟随自身代码页（GBK cmd 窗口才能正常显示中文）；
+        # 管道/重定向/CI 用 utf-8
+        if sys.stdout.isatty():
+            sys.stdout.reconfigure(errors="replace")
+        else:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main())

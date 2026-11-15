@@ -63,7 +63,7 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
               return next
             })
           } else if (ev.type === "meta") {
-            markLast({ label: ev.payload.injection, color: ctx.active?.color })
+            markLast({ label: ev.payload.injection, color: ctx.active?.color, note: ev.payload.note ?? undefined })
           } else if (ev.type === "done") {
             markLast({ seconds: ev.payload.seconds, tps: ev.payload.tok_per_s })
           } else if (ev.type === "error") {
@@ -120,7 +120,7 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
           {busy && ctx.messages[ctx.messages.length - 1]?.content === "" && (
             <div className="flex items-center gap-2 text-[11px] text-[#A8A29E]">
               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#1D9E75]" />
-              生成中
+              {ctx.messages[ctx.messages.length - 1]?.note || "生成中"}
             </div>
           )}
         </div>
