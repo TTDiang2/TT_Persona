@@ -7,7 +7,7 @@ import {
 import ParamPanel from "@/components/ParamPanel"
 import type { Ctx } from "@/App"
 import type { Msg } from "@/lib/api"
-import { clean, streamChat } from "@/lib/api"
+import { api, clean, describeLayers, parseLayers, streamChat } from "@/lib/api"
 
 export default function LabView({ ctx }: { ctx: Ctx }) {
   const [input, setInput] = useState("")
@@ -66,6 +66,17 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
             markLast({ label: ev.payload.injection, color: ctx.active?.color, note: ev.payload.note ?? undefined })
           } else if (ev.type === "done") {
             markLast({ seconds: ev.payload.seconds, tps: ev.payload.tok_per_s })
+            // 观测（L2）：回复完成后把激活投影到当前人格（HF 后端才有）
+            if (ctx.status?.backend !== "gguf" && ctx.active) {
+              const lastText = ctx.messages[ctx.messages.length - 1]?.content ?? ""
+              void api
+                .observe({ texts: [lastText], personas: [ctx.active.name] })
+                .then((r) => {
+                  const score = r.results.find((x) => x.persona === ctx.active!.name)?.score
+                  if (score != null) markLast({ proj: score })
+                })
+                .catch(() => {})
+            }
           } else if (ev.type === "error") {
             markLast({ content: ev.payload, error: true })
           }
@@ -94,7 +105,7 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
             <span className="text-[13px] font-medium">对话</span>
             <span className="rounded-full bg-[#F5F3EF] px-2 py-0.5 text-[10px] text-[#78716C]">
               {ctx.mode === "trait"
-                ? `${ctx.active?.label ?? "baseline"} · L${ctx.layer} · α ${ctx.alpha.toFixed(2)}`
+                ? `${ctx.active?.label ?? "baseline"} · ${describeLayers(parseLayers(ctx.layerSpec, ctx.status?.layers ?? 32)) || `L${ctx.active?.layer ?? "?"}`} · α ${ctx.alpha.toFixed(2)}`
                 : ctx.mode === "mix"
                   ? ctx.mixItems.length
                     ? `组合 ×${ctx.mixItems.length} · α ${ctx.alpha.toFixed(2)}`
@@ -173,6 +184,7 @@ function Bubble({ msg, color }: { msg: Msg; color: string }) {
   const timing = [
     msg.seconds != null ? `${msg.seconds}s` : null,
     msg.tps ? `${msg.tps} tok/s` : null,
+    msg.proj != null ? `投影 ${msg.proj.toFixed(2)}` : null,
     msg.stopped ? "已停止" : null,
   ]
     .filter(Boolean)

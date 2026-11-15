@@ -4,6 +4,7 @@
 //! 启动时先探一下端口：后端已经在跑就直接用，没跑就按配置拉起来。
 //! 后端输出写进 %APPDATA%/TT_Persona/backend.log（滚动保留），UI 出错时可从
 //! `GET /api/engine/log` 读到——之前丢弃 stdout/stderr，加载失败只能盲猜。
+//! 托盘常驻：关窗只是隐藏，后端继续服务；托盘菜单可恢复窗口或退出。
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -14,6 +15,10 @@ use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Manager, WindowEvent};
 
 const PORT: u16 = 8791;
 
@@ -135,6 +140,36 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            // 关窗 = 隐藏到托盘，后端继续服务；真正退出走托盘菜单
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
+        .setup(|app| {
+            let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出 TT_Persona", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
+            TrayIconBuilder::with_id("main")
+                .icon(app.default_window_icon().expect("missing icon").clone())
+                .tooltip("TT_Persona")
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .build(app)?;
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

@@ -231,6 +231,17 @@ def t_cancel_criteria_shape():
     expect(bool(out.all()), "置位后全停")
 
 
+def t_describe_layers():
+    """多层注入的层描述：连续折叠成区间，离散逐个列"""
+    from engine import Engine
+    f = Engine.describe_layers
+    assert f([]) == "无", f([])
+    assert f([18]) == "L18", f([18])
+    assert f([16, 17, 18, 19, 20]) == "L16-20(5层)", f([16, 17, 18, 19, 20])
+    assert f([16, 18, 20, 22, 24]) == "L16,L18,L20,L22,L24", f([16, 18, 20, 22, 24])
+    assert f([18, 19]) == "L18,L19", f([18, 19])
+
+
 for name, fn in [
     ("cvec 读写 roundtrip", t_cvec_roundtrip),
     ("cvec 拒绝层号 0", t_cvec_rejects_zero_layer),
@@ -241,6 +252,7 @@ for name, fn in [
     ("config 保存 roundtrip", t_config_save_roundtrip),
     ("α→strength 剂量契约", t_alpha_to_strength_semantics),
     ("CancelCriteria 返回形状", t_cancel_criteria_shape),
+    ("describe_layers 区间折叠", t_describe_layers),
 ]:
     check(name, fn)
 

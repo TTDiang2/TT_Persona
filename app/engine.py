@@ -74,6 +74,7 @@ class Engine:
         self.progress = None          # {task, current, total}：长扫描任务的进度
         self.cancel = threading.Event()  # 试层/因果扫描/重建的取消开关（开始时 clear）
         self.norms = {}
+        self.norms_all = None        # 全层残差范数缓存（一次前向批量算）
         self.tokens_generated = 0
         self.gen_seconds = 0.0
         self.gen_hist = []            # 最近 10 次生成速度（滑动平均用）
@@ -105,6 +106,7 @@ class Engine:
             self.layers = None
             self.cfg = None
             self.norms.clear()
+            self.norms_all = None
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             self._load()
@@ -303,12 +305,46 @@ class Engine:
     def residual_norm(self, layer):
         if layer in self.norms:
             return self.norms[layer]
-        enc = self.tok(CALIB_TEXT, return_tensors="pt",
-                       truncation=True, max_length=256).to(self.device)
-        hs = self.model(**enc, output_hidden_states=True).hidden_states
-        v = float(hs[layer + 1].float().norm(dim=-1).median())
-        self.norms[layer] = v
-        return v
+        norms = self.residual_norms_all()
+        return norms[layer]
+
+    @torch.no_grad()
+    def residual_norms_all(self):
+        """一次前向抓全部层的残差中位范数（多层注入 / GGUF 多层转换用）。
+
+        norms_all[L] = ‖r_L‖，与 hs[L+1]（block L 输出）同源。
+        """
+        if self.norms_all is None:
+            enc = self.tok(CALIB_TEXT, return_tensors="pt",
+                           truncation=True, max_length=256).to(self.device)
+            hs = self.model(**enc, output_hidden_states=True).hidden_states
+            self.norms_all = [float(h.float().norm(dim=-1).median()) for h in hs[1:]]
+            # 单层缓存也一起填上
+            for i, v in enumerate(self.norms_all):
+                self.norms.setdefault(i, v)
+        return self.norms_all
+
+    @staticmethod
+    def describe_layers(layers):
+        """[16,17,...,24] → "L16-24(9层)"；离散 → "L16,L18,L24" """
+        if not layers:
+            return "无"
+        layers = sorted(layers)
+        parts, start, prev = [], layers[0], layers[0]
+        for L in layers[1:] + [None]:
+            if L is not None and L == prev + 1:
+                prev = L
+                continue
+            if prev == start:
+                parts.append(f"L{start}")
+            elif prev == start + 1:
+                parts.append(f"L{start}")
+                parts.append(f"L{prev}")
+            else:
+                parts.append(f"L{start}-{prev}({prev - start + 1}层)")
+            if L is not None:
+                start = prev = L
+        return ",".join(parts)
 
     # ------------------------------------------------------------ 注入
 
@@ -321,22 +357,29 @@ class Engine:
         if injection["mode"] == "trait":
             name = injection["trait"]
             vec, stored_layer = self.load_vector(name)
-            # 显式传 layer=0 也要生效，不能用 or（0 是假值）
-            layer = injection.get("layer")
-            layer = int(stored_layer if layer is None else layer)
-            self._check_layer(layer)
+            # 多层：显式传 layers 数组 = 同一根向量铺多层（每层按该层残差范数定标）
+            layers = injection.get("layers")
+            if layers:
+                layers = sorted({int(x) for x in layers})
+            else:
+                # 兼容旧单层：显式传 layer=0 也要生效，不能用 or（0 是假值）
+                layer = injection.get("layer")
+                layers = [int(stored_layer if layer is None else layer)]
+            for L in layers:
+                self._check_layer(L)
             alpha = float(injection.get("alpha", 0.8))
-            scale = self.residual_norm(layer)
-            dev = next(self.layers[layer].parameters()).device
-            v = (vec.float() * alpha * scale).to(device=dev, dtype=torch.bfloat16).view(1, 1, -1)
+            for L in layers:
+                scale = self.residual_norm(L)
+                dev = next(self.layers[L].parameters()).device
+                v = (vec.float() * alpha * scale).to(device=dev, dtype=torch.bfloat16).view(1, 1, -1)
 
-            def h(module, args, output):
-                if isinstance(output, tuple):
-                    return (output[0] + v,) + output[1:]
-                return output + v
+                def h(module, args, output, v=v):
+                    if isinstance(output, tuple):
+                        return (output[0] + v,) + output[1:]
+                    return output + v
 
-            handles.append(self.layers[layer].register_forward_hook(h))
-            desc = f"{name} · L{layer} · α={alpha:.2f}"
+                handles.append(self.layers[L].register_forward_hook(h))
+            desc = f"{name} · {self.describe_layers(layers)} · α={alpha:.2f}"
 
         elif injection["mode"] == "multi":
             # 每个人格注入它自己的采集层，权重 × alpha 作为强度
@@ -756,6 +799,53 @@ class Engine:
             return {"layer": layer, "neuron": neuron,
                     "col_norm": round(float(col.norm()), 3),
                     "rows": rows}
+
+    # ------------------------------------------------------------ 观测
+
+    @torch.no_grad()
+    def observe(self, texts, personas, injection=None):
+        """人格投影：每段文本在每个人格采集层的末 token 激活 · 人格向量（cosine）。
+
+        personas: [(name, vec(float 1D), layer)]，由 server 组装；
+        injection 可选（编译好的注入参数）——注入状态下同文本的前向即「带人格」的
+        激活，投影分位移就是注入强度的直接观测。
+
+        返回 {results: [{text_idx, persona, layer, score}]}，score ∈ [-1, 1]。
+        """
+        self.require()
+        with self._busy("人格投影"):
+            results = []
+            inj_handles = []
+            if injection:
+                inj_handles, _ = self.install(injection)
+            need = sorted({L for _, _, L in personas})
+            caps = {}
+            hooks = []
+            try:
+                for L in need:
+                    def h(module, args, output, L=L):
+                        x = output[0] if isinstance(output, tuple) else output
+                        caps[L] = x[0, -1, :].float()
+                    hooks.append(self.layers[L].register_forward_hook(h))
+                for i, text in enumerate(texts):
+                    enc = self.tok(text, return_tensors="pt", truncation=True,
+                                   max_length=512).to(self.device)
+                    self.model(**enc)
+                    for name, vec, L in personas:
+                        act = caps.get(L)
+                        if act is None:
+                            continue
+                        v = vec.to(act.device)
+                        score = float(torch.dot(act, v) /
+                                      (act.norm() * v.norm() + 1e-8))
+                        results.append({"text_idx": i, "persona": name,
+                                        "layer": L, "score": round(score, 4)})
+            finally:
+                for hh in hooks:
+                    hh.remove()
+                for hh in inj_handles:
+                    hh.remove()
+            return {"results": results}
 
 
 engine = Engine()

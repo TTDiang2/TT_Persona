@@ -316,11 +316,34 @@ def main():
             raise RuntimeError("GGUF 方向级注入后输出为空")
         return f"{trait} · {str(meta.get('injection', ''))[:36]} → {text[:32]}…"
 
+    def check_multilayer():
+        """多层注入：同一根向量铺多层，meta 描述含全部层号且能出 token"""
+        st = state["status"]
+        if st.get("backend") == "gguf":
+            return "跳过（GGUF 多层用连续区间，见 GGUF 项）"
+        name = state["personas"][0]["name"]
+        n = st["layers"]
+        layers = sorted({pick_layer(18), min(20, n - 2)})
+        text, meta = stream_text("/api/chat", {
+            "messages": [{"role": "user", "content": "用一句话介绍你自己。"}],
+            "injection": {"mode": "trait", "trait": name, "alpha": 0.4, "layers": layers},
+            "temperature": 0.7, "max_tokens": 40, "thinking": False,
+        }, base)
+        if not text:
+            raise RuntimeError("多层注入输出为空")
+        desc = str(meta.get("injection", ""))
+        missing = [L for L in layers if f"L{L}" not in desc]
+        if missing:
+            raise RuntimeError(f"meta 描述缺层号 {missing}：{desc}")
+        return f"{name} · {desc[:44]}"
+
     run("模型就绪", check_status)
     if state.get("status"):
         run("人格库可读", check_personas)
     if state.get("personas"):
         run("流式生成", check_chat)
+    if state.get("status"):
+        run("多层注入", check_multilayer)
     if state.get("status"):
         run("神经元扫描", check_scan)
     if state.get("scan"):

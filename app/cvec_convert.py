@@ -174,13 +174,28 @@ def write_control_vector_gguf(out_path, directions, n_embd):
 
 # ---------------------------------------------------------------- 人格转换
 
+def cvec_layers(path):
+    """读 cvec 文件携带的 1-based 层号列表（server 决定 layer-range 用）"""
+    _, _, kv = read_header(path)
+    s = kv.get("tt_persona.direction_layers", "")
+    layers = sorted({int(x) for x in s.split(",") if str(x).strip().isdigit()})
+    if not layers:
+        raise RuntimeError(f"{path} 缺少 tt_persona.direction_layers 元数据")
+    return layers
+
+
 def convert_persona(name, gguf_path, engine, out_dir=None, norm=None):
     """traits/<name>.pt → traits/<name>.cvec.gguf。
 
+    多层铺法：有全层残差范数（引擎实测或 .pt 的 norms 字段）时铺全部层——
+    每层 direction.{L+1} = 单位向量 × ‖r_L‖，llama 侧用 --control-vector-layer-range
+    选生效范围，strength 仍 == α。旧 .pt 只有单层 norm → 只写采集层（向后兼容）。
+
     残差范数来源优先级：
-      1. 显式传入 norm（CLI 用）
-      2. bf16 引擎在线实测（engine 就绪且维度一致）
-      3. .pt 里保存过的 norm（建人格时记录）
+      1. 显式传入 norm（CLI 用，单层）
+      2. bf16 引擎在线实测全层（engine 就绪且维度一致）
+      3. .pt 里保存过的 norms（建人格时记录）
+      4. .pt 的单层 norm（旧格式）
     """
     p = engine.vector_path(name) if hasattr(engine, "vector_path") else None
     if p is None or not Path(p).exists():
@@ -200,23 +215,32 @@ def convert_persona(name, gguf_path, engine, out_dir=None, norm=None):
     if layer0 + 1 > n_layer:
         raise RuntimeError(f"注入层 L{layer0} 超出 GGUF 模型层数（{n_layer} 层）")
 
-    # 范数标定
+    directions = None
     if norm is None and hasattr(engine, "state") and engine.state == "ready" \
             and engine.cfg is not None \
             and int(getattr(engine.cfg, "hidden_size", 0) or 0) == dim:
-        norm = engine.residual_norm(layer0)
-    if norm is None:
-        norm = d.get("norm")
-    if norm is None:
-        raise RuntimeError(
-            f"「{name}」缺少残差范数标定：GGUF 后端下量不到，请切回 HF 后端点一次"
-            f"「重建全部」或重新保存该人格。")
+        all_norms = engine.residual_norms_all()
+        n = min(len(all_norms), n_layer)
+        directions = {L + 1: vec / vec.norm() * float(all_norms[L]) for L in range(n)}
+    if directions is None:
+        norms = d.get("norms")
+        if isinstance(norms, (list, tuple)) and len(norms) >= 1:
+            n = min(len(norms), n_layer)
+            directions = {L + 1: vec / vec.norm() * float(norms[L]) for L in range(n)}
+    if directions is None:
+        if norm is None:
+            norm = d.get("norm")
+        if norm is None:
+            raise RuntimeError(
+                f"「{name}」缺少残差范数标定：GGUF 后端下量不到，请切回 HF 后端点一次"
+                f"「重建全部」或重新保存该人格。")
+        directions = {layer0 + 1: vec / vec.norm() * float(norm)}
 
-    scaled = vec / vec.norm() * float(norm)
     out = Path(out_dir or Path(p).parent) / f"{name}.cvec.gguf"
-    write_control_vector_gguf(out, {layer0 + 1: scaled}, n_embd)
+    write_control_vector_gguf(out, directions, n_embd)
     return {"ok": True, "path": str(out), "layer": layer0 + 1,
-            "n_embd": n_embd, "norm": round(float(norm), 3)}
+            "layers": sorted(directions.keys()), "multi": len(directions) > 1,
+            "n_embd": n_embd, "norm": round(float(directions[layer0 + 1].norm()), 3)}
 
 
 def main(argv):

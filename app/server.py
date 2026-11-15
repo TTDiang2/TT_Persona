@@ -359,10 +359,10 @@ def create_persona(body: PersonaIn):
     if not (0 <= body.layer < n_layers):
         raise HTTPException(400, f"注入层越界：{body.layer} 不在 0~{n_layers - 1} 范围内")
     vec = engine.build_trait({"target": body.target, "neutral": body.neutral}, body.layer)
-    # 保存残差中位范数：GGUF 转换器在引擎不加载时也能标定剂量
+    # 保存残差中位范数：单层 norm（旧字段，兼容）+ 全层 norms（多层注入/GGUF 多层转换）
     norm = float(engine.residual_norm(body.layer))
     torch.save({"vec": vec, "layer": body.layer, "name": body.name, "dim": vec.numel(),
-                "norm": norm},
+                "norm": norm, "norms": engine.residual_norms_all()},
                engine.vector_path(body.name))
     pairs_path(body.name).write_text(
         json.dumps({"target": body.target, "neutral": body.neutral},
@@ -440,7 +440,8 @@ def rebuild_personas():
                 skipped.append(f"{name}({e})")
                 continue
             torch.save({"vec": vec, "layer": layer, "name": name, "dim": vec.numel(),
-                        "norm": float(engine.residual_norm(layer))},
+                        "norm": float(engine.residual_norm(layer)),
+                        "norms": engine.residual_norms_all()},
                        engine.vector_path(name))
             if m.get("needs_rebuild"):
                 m["needs_rebuild"] = False
@@ -542,30 +543,115 @@ def convert_persona_ep(name: str, body: dict | None = None):
 
 # ---------------------------------------------------------------- 生成
 
-def cvec_args_for(injection):
-    """把注入参数编译成 (相对文件名, strength) 列表 + 描述。
+def _combo_file(items):
+    """把 multi 组合编译成单个 cvec 文件（GGUF 用）。
 
-    strength == bf16 侧的 α（残差范数已在转换时烘进文件，剂量语义跨后端一致）。
+    每根向量只放它自己的采集层：direction.{L+1} = 单位向量 × ‖r_L‖ × (w/Σw)，
+    strength 统一用 α —— 与 HF multi 的「权重归一 × α」语义严格一致。
+    文件名带源 .pt 的最大 mtime，人格重建后自动换名重编（旧的清掉）。
+    """
+    import torch as _torch
+    metas, mt = [], 0
+    total_w = sum(max(0.0, float(it.get("weight", 1.0))) for it in items) or 1.0
+    for it in items:
+        p = engine.vector_path(it["trait"])
+        if not p.exists():
+            raise HTTPException(404, f"人格 {it['trait']} 不存在")
+        d = _torch.load(p, map_location="cpu", weights_only=False)
+        norms = d.get("norms")
+        if not norms:
+            raise HTTPException(409, f"「{it['trait']}」的 .pt 缺 norms 字段（旧格式）。"
+                                     f"多层/组合的 GGUF 注入需要全层范数：请到 HF 后端点一次「重建全部」。")
+        metas.append({
+            "vec": d["vec"].float() / d["vec"].float().norm(),
+            "norms": norms,
+            "w": max(0.0, float(it.get("weight", 1.0))) / total_w,
+            "layer": int(d["layer"]),
+        })
+        mt = max(mt, int(p.stat().st_mtime))
+    fname = f"__combo_{mt}.cvec.gguf"
+    for f in TRAIT_DIR.glob("__combo_*.cvec.gguf"):
+        if f.name != fname:
+            f.unlink()
+    path = TRAIT_DIR / fname
+    if not path.exists():
+        n_embd = int(metas[0]["vec"].numel())
+        directions = {}
+        for m in metas:
+            L = m["layer"]
+            if L + 1 > len(m["norms"]):
+                raise HTTPException(409, f"采集层 L{L} 超出 norms 范围，请重建该人格")
+            directions[L + 1] = m["vec"] * float(m["norms"][L]) * m["w"]
+        cvec_convert.write_control_vector_gguf(path, directions, n_embd)
+    capture = sorted({m["layer"] for m in metas})
+    return fname, capture
+
+
+def cvec_args_for(injection):
+    """把注入参数编译成 (相对文件名, strength) 列表 + 描述 + 注入层（0-based）。
+
+    strength == bf16 侧的 α（残差范数已在文件里按层烘焙，剂量语义跨后端一致）。
+    返回 (args, desc, wanted_layers)；multi 返回 wanted=采集层集合（只用于定 range 界）。
     """
     if not injection or injection.get("mode") in (None, "none"):
-        return [], "baseline"
+        return [], "baseline", [], False
     mode = injection.get("mode")
     if mode == "trait":
         name = injection["trait"]
         alpha = float(injection.get("alpha", 0.8))
-        return [(f"{name}.cvec.gguf", alpha)], f"{name} · GGUF · α={alpha:.2f}"
+        layers = injection.get("layers")
+        if layers:
+            wanted = sorted({int(x) for x in layers})
+        else:
+            layer = injection.get("layer")
+            wanted = [int(layer) if layer is not None else 18]
+        return [(f"{name}.cvec.gguf", alpha)], \
+            f"{name} · {engine.describe_layers(wanted)} · GGUF · α={alpha:.2f}", wanted, False
     if mode == "multi":
         items = injection.get("items", [])
         alpha = float(injection.get("alpha", 0.8))
-        total = sum(max(0.0, float(it.get("weight", 1.0))) for it in items) or 1.0
-        args = [(f"{it['trait']}.cvec.gguf", float(it.get("weight", 1.0)) / total * alpha)
-                for it in items]
+        fname, capture = _combo_file(items)
         desc = " + ".join(f"{it['trait']}×{float(it.get('weight', 1.0)):.1f}" for it in items)
-        return args, desc + f" · GGUF · α={alpha:.2f}"
+        # 编译文件只在各采集层有 direction：range 取 [min, max] 界即可，
+        # 中间层无 direction（null），不做离散检查
+        return [(fname, alpha)], desc + f" · GGUF · α={alpha:.2f}", capture, True
     if mode == "neuron":
         raise HTTPException(409, "GGUF 后端物理上不支持神经元级注入"
                                  "（llama.cpp 没有逐层干预 API）。请用方向型人格，或切回 HF 后端。")
     raise HTTPException(400, f"未知注入模式：{mode}")
+
+
+def _gguf_layer_plan(wanted, cvec_file, strict=True):
+    """把 0-based 注入层集合编译成 llama 的 --control-vector-layer-range。
+
+    返回 (layer_range or None, 层数)。
+    strict=True（trait）：离散多层 → 409（llama.cpp 层范围是单一连续区间），
+      并校验文件已烘这些层。
+    strict=False（multi 编译文件）：direction 只存在于各采集层，range 取
+      [min, max] 界即可，中间层为 null 无副作用，不做离散/缺失检查。
+    """
+    import cvec_convert as cc
+    file_layers = cc.cvec_layers(cvec_file)          # 1-based
+    if not wanted:
+        return None, len(file_layers)
+    if any(L == 0 for L in wanted):
+        raise HTTPException(409, "GGUF 后端无法干预第 0 层（llama.cpp 的 control vector "
+                                 "不含 block 0）。请从第 1 层起选。")
+    if not strict:
+        return [min(wanted), max(wanted)], len(wanted)
+    file_0 = {L - 1 for L in file_layers}
+    missing = [L for L in wanted if L not in file_0]
+    if missing:
+        raise HTTPException(409, f"cvec 文件只烘了 {len(file_layers)} 层方向"
+                                 f"（{'旧格式' if len(file_layers) == 1 else '部分层缺失'}），"
+                                 f"缺少 L{','.join(map(str, missing))}。请对该人格重新点「转 GGUF」"
+                                 f"（新版会铺全部层），再试多层注入。")
+    a, b = min(wanted), max(wanted)
+    if b - a + 1 != len(wanted):
+        raise HTTPException(409, f"GGUF 的层范围只支持连续区间（如 16-24），"
+                                 f"不支持离散组合 {engine.describe_layers(wanted)}。"
+                                 f"任意层组合请用 HF 后端。")
+    return [a, b], len(wanted)
 
 
 @app.post("/api/chat")
@@ -588,20 +674,24 @@ def _gguf_chat(body: ChatIn, request: Request):
 
     def worker():
         try:
-            args, desc = cvec_args_for(body.injection)
-            # 懒重启会先发生（27B 模型可能 60s+），提前告诉用户别对着空白干等
-            note = None
-            if gguf.will_restart(engine.settings, args, TRAIT_DIR):
-                note = ("GGUF 后端重启中（人格或 α 变了），"
-                        "首次回复要等 llama-server 加载（约 5–30 秒）")
-            q.put(("meta", {"injection": desc, "layer": None, "note": note}))
-            for fname, _s in args:
+            args, desc, wanted, discrete_ok = cvec_args_for(body.injection)
+            layer_range = None
+            if args:
+                fname = args[0][0]
                 pname = fname.removesuffix(".cvec.gguf")
                 if not (TRAIT_DIR / fname).exists():
                     raise RuntimeError(
                         f"「{pname}」还没有 GGUF 控制向量文件：去人格库对该人格点「转 GGUF」"
                         f"（POST /api/personas/{pname}/convert）。")
-            gguf.ensure(engine.settings, args, TRAIT_DIR)  # 参数变了会懒重启（5~30s）
+                layer_range, _n = _gguf_layer_plan(wanted, TRAIT_DIR / fname,
+                                                   strict=not discrete_ok)
+            # 懒重启会先发生（27B 模型可能 60s+），提前告诉用户别对着空白干等
+            note = None
+            if gguf.will_restart(engine.settings, args, TRAIT_DIR, layer_range=layer_range):
+                note = ("GGUF 后端重启中（人格、层或 α 变了），"
+                        "首次回复要等 llama-server 加载（约 5–30 秒）")
+            q.put(("meta", {"injection": desc, "layer": None, "note": note}))
+            gguf.ensure(engine.settings, args, TRAIT_DIR, layer_range=layer_range)
             for kind, payload in gguf.chat_stream(
                     body.messages, body.temperature, body.max_tokens,
                     thinking=body.thinking, cancel=cancel):
@@ -761,6 +851,90 @@ def inspect(body: InspectIn):
         raise HTTPException(409, str(e))
     except Exception as e:
         raise HTTPException(400, f"神经元详情失败：{type(e).__name__}: {str(e)[:200]}")
+
+
+# ---------------------------------------------------------------- 观测
+
+class ObserveIn(BaseModel):
+    texts: list[str]
+    personas: list[str] = []      # 空 = 全部方向型人格
+    injection: dict | None = None
+
+
+@app.post("/api/observe")
+def observe(body: ObserveIn):
+    """人格投影观测：每段文本对每个人格的激活余弦（∈[-1,1]）。
+
+    injection 给定时是「带人格的前向」，位移直接反映注入强度。
+    """
+    require_hf("人格投影观测（要逐层 hidden states）")
+    if not body.texts:
+        raise HTTPException(400, "texts 不能为空")
+    meta = discover()
+    names = body.personas or [n for n, m in meta.items() if m.get("kind") != "neuron"]
+    personas = []
+    for n in names:
+        try:
+            vec, L = engine.load_vector(n)
+        except Exception:
+            continue  # 神经元型 / 缺向量
+        personas.append((n, vec.float(), L))
+    if not personas:
+        raise HTTPException(400, "没有可投影的方向型人格，先去建一个")
+    try:
+        return engine.observe(body.texts, personas, body.injection)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    except Exception as e:
+        raise HTTPException(400, f"观测失败：{type(e).__name__}: {str(e)[:200]}")
+
+
+class SweepIn(BaseModel):
+    prompt: str
+    persona: str
+    alphas: list[float] = [0.3, 0.6, 0.9, 1.2, 1.5]
+    max_tokens: int = 120
+    temperature: float = 0.7
+    layers: list[int] = []
+
+
+@app.post("/api/sweep")
+def sweep(body: SweepIn):
+    """剂量-响应扫描：同一提示词按 α 阶梯串行生成（HF 后端）。
+
+    GGUF 下每次改 α 都会懒重启 llama-server，N 档 = N 次重启，不支持。
+    """
+    require_hf("剂量扫描（GGUF 下每档 α 都要重启 llama-server）")
+    if not body.prompt.strip():
+        raise HTTPException(400, "prompt 不能为空")
+    if not body.alphas:
+        raise HTTPException(400, "alphas 不能为空")
+    if len(body.alphas) > 12:
+        raise HTTPException(400, "一次最多扫 12 档")
+    injection = {"mode": "trait", "trait": body.persona, "alpha": 0.8}
+    if body.layers:
+        injection["layers"] = body.layers
+    results = []
+    for alpha in body.alphas:
+        injection["alpha"] = float(alpha)
+        text, done, err = "", None, None
+        gen = engine.stream([{"role": "user", "content": body.prompt}],
+                            injection, body.temperature, body.max_tokens, False)
+        try:
+            for kind, payload in gen:
+                if kind == "delta":
+                    text += payload
+                elif kind == "done":
+                    done = payload
+                elif kind == "error":
+                    err = payload
+        finally:
+            gen.close()
+        results.append({"alpha": round(float(alpha), 2), "text": text,
+                        "seconds": (done or {}).get("seconds"),
+                        "tok_per_s": (done or {}).get("tok_per_s"),
+                        "error": err})
+    return {"persona": body.persona, "prompt": body.prompt, "results": results}
 
 
 # ---------------------------------------------------------------- 静态托管

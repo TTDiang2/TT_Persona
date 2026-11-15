@@ -81,9 +81,12 @@ class GgufBackend:
         is_ours = False
         if sys.platform == "win32":
             try:
+                # tasklist 输出是控制台代码页（GBK）——text=True 会在中文 Windows
+                # 上抛 UnicodeDecodeError，孤儿清理直接失效（复审 L0）
                 out = subprocess.run(
                     ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                    capture_output=True, text=True, timeout=10).stdout
+                    capture_output=True, timeout=10).stdout.decode(
+                        "gbk", errors="ignore")
                 is_ours = "llama-server" in out.lower()
             except Exception:
                 is_ours = False
@@ -131,8 +134,13 @@ class GgufBackend:
                 return guess
         return None
 
-    def _spawn(self, settings, cvec_args, traits_dir: Path):
-        """拉起 llama-server。cvec_args 是相对 traits_dir 的 ('file', strength) 列表"""
+    def _spawn(self, settings, cvec_args, traits_dir: Path, layer_range=None):
+        """拉起 llama-server。
+
+        cvec_args 是相对 traits_dir 的 ('file', strength) 列表；
+        layer_range 是 0-based 的 [start, end]（含端点），经
+        --control-vector-layer-range 传给 llama.cpp（多层注入用）。
+        """
         model = settings.get("gguf_path")
         bin_path = self.find_bin(settings.get("llama_server_bin", "llama-server"))
         if not bin_path:
@@ -153,6 +161,9 @@ class GgufBackend:
         ]
         for fname, strength in cvec_args:
             args += ["--control-vector-scaled", f"{fname}:{strength:.3f}"]
+        if layer_range:
+            args += ["--control-vector-layer-range", str(int(layer_range[0])),
+                     str(int(layer_range[1]))]
 
         log_path = _appdata_dir() / "llama-server.log"
         _rotate(log_path)
@@ -170,9 +181,10 @@ class GgufBackend:
         except Exception:
             pass
         self.sig = (str(model), tuple(cvec_args), port, str(bin_path),
-                    int(settings.get("gguf_ngl", 999)), int(settings.get("gguf_ctx", 8192)))
+                    int(settings.get("gguf_ngl", 999)), int(settings.get("gguf_ctx", 8192)),
+                    tuple(layer_range) if layer_range else None)
         log("spawn pid=", self.proc.pid, " port=", port,
-            " cvec=", cvec_args or "无")
+            " cvec=", cvec_args or "无", " range=", layer_range or "全")
 
     def stop(self):
         if self.proc is None:
@@ -227,12 +239,16 @@ class GgufBackend:
                 log_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-8:])
         return f"llama-server 进程退出。日志最后几行：\n{tail or '（空）'}"
 
-    def ensure(self, settings, cvec_args, traits_dir: Path, timeout_s=300):
-        """确保 llama-server 以这套参数在跑；签名不同则懒重启。"""
+    def ensure(self, settings, cvec_args, traits_dir: Path, timeout_s=300, layer_range=None):
+        """确保 llama-server 以这套参数在跑；签名不同则懒重启。
+
+        layer_range：0-based [start, end]（含端点），多层注入的生效范围。
+        """
         port = int(settings.get("gguf_port", 8792))
         new_sig = (str(settings.get("gguf_path")), tuple(cvec_args), port,
                    str(self.find_bin(settings.get("llama_server_bin", "llama-server"))),
-                   int(settings.get("gguf_ngl", 999)), int(settings.get("gguf_ctx", 8192)))
+                   int(settings.get("gguf_ngl", 999)), int(settings.get("gguf_ctx", 8192)),
+                   tuple(layer_range) if layer_range else None)
         with self._lock:
             if self._alive() and self.sig == new_sig:
                 self.state = "ready"
@@ -254,7 +270,7 @@ class GgufBackend:
                     raise RuntimeError(
                         f"端口 {port} 被占用，且不是本工具管理的 llama-server。"
                         f"请结束那个进程，或在设置里换一个 gguf_port。")
-                self._spawn(settings, cvec_args, traits_dir)
+                self._spawn(settings, cvec_args, traits_dir, layer_range=layer_range)
                 self._health(timeout_s)
                 self.state = "ready"
                 log("就绪")
@@ -271,12 +287,13 @@ class GgufBackend:
         """/api/engine/reload 用：清注入重启（baseline）"""
         self.ensure(settings, [], traits_dir)
 
-    def will_restart(self, settings, cvec_args, traits_dir: Path) -> bool:
+    def will_restart(self, settings, cvec_args, traits_dir: Path, layer_range=None) -> bool:
         """按 ensure 的签名规则预判：下次对话会不会触发重启（给 UI 提前提示用）"""
         port = int(settings.get("gguf_port", 8792))
         new_sig = (str(settings.get("gguf_path")), tuple(cvec_args), port,
                    str(self.find_bin(settings.get("llama_server_bin", "llama-server"))),
-                   int(settings.get("gguf_ngl", 999)), int(settings.get("gguf_ctx", 8192)))
+                   int(settings.get("gguf_ngl", 999)), int(settings.get("gguf_ctx", 8192)),
+                   tuple(layer_range) if layer_range else None)
         return not (self._alive() and self.sig == new_sig)
 
     # ------------------------------------------------------------ 生成
@@ -311,40 +328,53 @@ class GgufBackend:
         t0 = time.time()
         n_tok = 0
         first = None
-        try:
-            resp = urllib.request.urlopen(req, timeout=timeout)
-            for raw in resp:
-                if cancel is not None and cancel.is_set():
-                    break
-                line = raw.decode("utf-8", "ignore").strip()
-                if not line.startswith("data:"):
-                    continue
-                payload = line[5:].strip()
-                if payload == "[DONE]":
-                    break
-                try:
-                    obj = json.loads(payload)
-                except Exception:
-                    continue
-                if obj.get("error"):
-                    yield "error", obj["error"].get("message", str(obj["error"]))
-                    return
-                choices = obj.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                chunk = delta.get("content")
-                if chunk is None and thinking:
-                    chunk = delta.get("reasoning_content")
-                if chunk:
-                    if first is None:
-                        first = time.time() - t0
-                    n_tok += 1
-                    yield "delta", chunk
-            resp.close()
-        except Exception as e:
-            yield "error", f"GGUF 请求失败：{type(e).__name__}: {e}"
-            return
+        attempts = 0
+        while True:
+            attempts += 1
+            err_msg = None
+            try:
+                resp = urllib.request.urlopen(req, timeout=timeout)
+                for raw in resp:
+                    if cancel is not None and cancel.is_set():
+                        break
+                    line = raw.decode("utf-8", "ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(payload)
+                    except Exception:
+                        continue
+                    if obj.get("error"):
+                        err_msg = obj["error"].get("message", str(obj["error"]))
+                        break
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    chunk = delta.get("content")
+                    if chunk is None and thinking:
+                        chunk = delta.get("reasoning_content")
+                    if chunk:
+                        if first is None:
+                            first = time.time() - t0
+                        n_tok += 1
+                        yield "delta", chunk
+                resp.close()
+            except Exception as e:
+                err_msg = f"GGUF 请求失败：{type(e).__name__}: {e}"
+            # spawn 刚完成时首个请求可能撞上初始化窗口（Failed to parse input），
+            # 一个 token 都没出的 parse 类错误重试一次
+            if err_msg and n_tok == 0 and attempts == 1 and "parse" in err_msg.lower():
+                log("首个请求报 parse 错误，重试一次：", err_msg[:120])
+                time.sleep(0.5)
+                continue
+            if err_msg:
+                yield "error", err_msg
+                return
+            break
         dt = max(time.time() - t0, 1e-3)
         if cancel is None or not cancel.is_set():
             yield "done", {"seconds": round(dt, 2),

@@ -1,10 +1,11 @@
 import { SpringSelect } from "@/components/ui/spring-select"
 import { TorqueDial } from "@/components/ui/torque-dial"
 import type { Ctx } from "@/App"
+import { parseLayers } from "@/lib/api"
 
 export default function ParamPanel({ ctx }: { ctx: Ctx }) {
-  const layers = Array.from({ length: ctx.status?.layers ?? 32 }, (_, i) => i)
   const neuronOk = ctx.status?.supports_neuron !== false
+  const parsedLayers = parseLayers(ctx.layerSpec, ctx.status?.layers ?? 32)
 
   return (
     <aside className="flex w-[264px] shrink-0 flex-col gap-4 overflow-y-auto rounded-2xl border border-[#E3E0D9] bg-white p-4">
@@ -57,12 +58,39 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
           </div>
 
           <div>
-            <div className="mb-1.5 text-[11px] text-[#78716C]">注入层</div>
-            <SpringSelect
-              options={layers.map((l) => ({ value: String(l), label: `第 ${l} 层` }))}
-              value={String(ctx.layer)}
-              onChange={(v) => ctx.setLayer(Number(v))}
+            <div className="mb-1.5 flex items-center justify-between text-[11px]">
+              <span className="text-[#78716C]">注入层</span>
+              <div className="flex gap-1">
+                <button
+                  onClick={() => ctx.setLayerSpec(String(ctx.active?.layer ?? 18))}
+                  className="rounded px-1.5 py-0.5 text-[9.5px] text-[#A8A29E] hover:bg-[#F5F3EF] hover:text-[#57534E]"
+                >
+                  采集层
+                </button>
+                <button
+                  onClick={() => ctx.setLayerSpec("14-24")}
+                  className="rounded px-1.5 py-0.5 text-[9.5px] text-[#A8A29E] hover:bg-[#F5F3EF] hover:text-[#57534E]"
+                >
+                  中段多层
+                </button>
+              </div>
+            </div>
+            <input
+              value={ctx.layerSpec}
+              onChange={(e) => ctx.setLayerSpec(e.target.value)}
+              placeholder="18 或 16-24,30"
+              className={`w-full rounded-lg border px-2.5 py-1.5 text-[11px] tabular-nums outline-none focus:border-[#A8A29E] ${
+                parsedLayers.length ? "border-[#E3E0D9]" : "border-[#E24B4A]"
+              }`}
             />
+            <div className="mt-1 flex items-center justify-between text-[9px] text-[#B5B0A8]">
+              <span>逗号分隔，支持 16-24 区间写法</span>
+              <span>
+                {parsedLayers.length
+                  ? `${parsedLayers.length} 层`
+                  : "层号无效"}
+              </span>
+            </div>
           </div>
 
           <div className="flex flex-col items-center gap-1 pt-1">
@@ -77,6 +105,13 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
             />
           </div>
 
+          {parsedLayers.length > 1 && (
+            <div className="rounded-xl bg-[#FCF3E4] px-3 py-2.5 text-[10.5px] leading-relaxed text-[#B26A00]">
+              多层注入：α 是<b>每层</b>剂量，总推力 ≈ α × 层数。5 层时建议 0.15–0.2 起步，
+              用「对比」页或「观测」页实测找窗口。
+            </div>
+          )}
+
           <div className="rounded-xl bg-[#F7F5F1] p-3">
             <div className="text-[10px] text-[#A8A29E]">
               {ctx.status?.backend === "gguf" ? "GGUF 剂量规律" : "实测规律"}
@@ -84,8 +119,9 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
             {ctx.status?.backend === "gguf" ? (
               <div className="mt-1.5 space-y-1 text-[10.5px] leading-relaxed text-[#78716C]">
                 <div>· α 直接映射 llama.cpp 的 control-vector strength</div>
-                <div>· 量化模型从 0.8 起步，1.2 以上崩坏趋势需重测</div>
-                <div>· 换人格或改 α 会重启 llama-server（几秒到半分钟）</div>
+                <div>· 量化模型从 0.6 起步，1.2 以上崩坏趋势需重测</div>
+                <div>· 多层/区间只支持连续区间（llama.cpp 限制）</div>
+                <div>· 换人格、层或改 α 会重启 llama-server（几秒到半分钟）</div>
               </div>
             ) : (
               <div className="mt-1.5 space-y-1 text-[10.5px] leading-relaxed text-[#78716C]">
@@ -186,7 +222,7 @@ function ManualAdd({ ctx }: { ctx: Ctx }) {
       <input
         name="layer"
         placeholder="层"
-        defaultValue={ctx.layer}
+        defaultValue={ctx.layerSpec.split(/[,，\-\s~]/)[0] || ""}
         min={0}
         max={totalLayers - 1}
         className="w-12 rounded-md border border-[#E3E0D9] px-1.5 py-1 text-[11px] outline-none focus:border-[#A8A29E]"

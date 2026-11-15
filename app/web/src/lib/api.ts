@@ -61,7 +61,7 @@ export type NeuronSpec = {
 
 export type Injection =
   | { mode: "none" }
-  | { mode: "trait"; trait: string; alpha: number; layer: number }
+  | { mode: "trait"; trait: string; alpha: number; layer?: number; layers?: number[] }
   | { mode: "multi"; items: { trait: string; weight: number }[]; alpha: number }
   | { mode: "neuron"; specs: NeuronSpec[] }
 
@@ -71,10 +71,68 @@ export type Msg = {
   label?: string
   color?: string
   note?: string
+  proj?: number
   seconds?: number
   tps?: number
   error?: boolean
   stopped?: boolean
+}
+
+export type ObserveResult = {
+  text_idx: number
+  persona: string
+  layer: number
+  score: number
+}
+
+export type SweepResult = {
+  persona: string
+  prompt: string
+  results: {
+    alpha: number
+    text: string
+    seconds?: number | null
+    tok_per_s?: number | null
+    error?: string | null
+  }[]
+}
+
+/** "14, 18, 22-26" → [14,18,22,23,24,25,26]，去重、排序、过滤越界（多层注入的层写法） */
+export const parseLayers = (s: string, max: number) => {
+  const out = new Set<number>()
+  for (const part of s.split(/[,，\s]+/).filter(Boolean)) {
+    const m = part.match(/^(\d+)\s*[-~]\s*(\d+)$/)
+    if (m) {
+      const [a, b] = [Number(m[1]), Number(m[2])]
+      for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
+        if (i >= 0 && i < max) out.add(i)
+      }
+    } else {
+      const v = Number(part)
+      if (Number.isInteger(v) && v >= 0 && v < max) out.add(v)
+    }
+  }
+  return [...out].sort((a, b) => a - b)
+}
+
+/** [16,17,18,22] → "L16-18,22"（badge 展示用，与后端 describe_layers 同风格） */
+export const describeLayers = (layers: number[]) => {
+  if (!layers.length) return "无"
+  const ls = [...layers].sort((a, b) => a - b)
+  const parts: string[] = []
+  let start = ls[0]
+  let prev = ls[0]
+  for (const L of [...ls.slice(1), null]) {
+    if (L !== null && L === prev + 1) {
+      prev = L
+      continue
+    }
+    if (prev === start) parts.push(`L${start}`)
+    else if (prev === start + 1) parts.push(`L${start}`, `L${prev}`)
+    else parts.push(`L${start}-${prev}`)
+    if (L !== null) start = prev = L
+  }
+  return parts.join(",")
 }
 
 export type ScanRow = {
@@ -145,10 +203,22 @@ export const api = {
   cancelScan: () =>
     jfetch<{ ok: boolean }>("/api/scan-cancel", { method: "POST" }),
   convertPersona: (name: string, body?: { gguf_path?: string }) =>
-    jfetch<{ ok: boolean; path: string; layer: number; n_embd: number; norm: number }>(
+    jfetch<{ ok: boolean; path: string; layer: number; layers?: number[]; multi?: boolean; n_embd: number; norm: number }>(
       `/api/personas/${name}/convert`,
       { method: "POST", headers: J, body: JSON.stringify(body ?? {}) },
     ),
+  observe: (body: { texts: string[]; personas?: string[]; injection?: Injection }) =>
+    jfetch<{ results: ObserveResult[] }>("/api/observe", {
+      method: "POST",
+      headers: J,
+      body: JSON.stringify(body),
+    }),
+  sweep: (body: { prompt: string; persona: string; alphas: number[]; max_tokens?: number }) =>
+    jfetch<SweepResult>("/api/sweep", {
+      method: "POST",
+      headers: J,
+      body: JSON.stringify(body),
+    }),
   patchPersona: (name: string, body: unknown) =>
     jfetch<Persona>(`/api/personas/${name}`, {
       method: "PATCH",

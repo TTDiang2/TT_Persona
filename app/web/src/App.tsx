@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { Dispatch, SetStateAction } from "react"
 import { PillNavigation } from "@/components/ui/pill-navigation"
 import { VelocityToast } from "@/components/ui/velocity-toast"
@@ -9,8 +9,9 @@ import LabView from "@/components/LabView"
 import CompareView from "@/components/CompareView"
 import LibraryView from "@/components/LibraryView"
 import LocateView from "@/components/LocateView"
+import ObserveView from "@/components/ObserveView"
 import type { Injection, Msg, NeuronSpec, Persona, Status } from "@/lib/api"
-import { api, IS_TAURI } from "@/lib/api"
+import { api, IS_TAURI, parseLayers } from "@/lib/api"
 
 export type Ctx = {
   status: Status | null
@@ -21,8 +22,9 @@ export type Ctx = {
   applyPersona: (p: Persona) => void
   alpha: number
   setAlpha: (n: number) => void
-  layer: number
-  setLayer: (n: number) => void
+  /** 注入层写法：单层 "18" 或多层 "16-24,30" */
+  layerSpec: string
+  setLayerSpec: (s: string) => void
   mode: "trait" | "mix" | "neuron"
   setMode: (m: "trait" | "mix" | "neuron") => void
   mixItems: { trait: string; weight: number }[]
@@ -46,18 +48,19 @@ export type Ctx = {
 
 export type LocateMode = "trait" | "neuron"
 
-export type View = "lab" | "compare" | "locate" | "library"
+export type View = "lab" | "compare" | "observe" | "locate" | "library"
 
 const NAV = [
   { id: "lab", label: "实验台" },
   { id: "compare", label: "对比" },
+  { id: "observe", label: "观测" },
   { id: "locate", label: "定位" },
   { id: "library", label: "人格库" },
 ]
 
 const readHash = (): View => {
   const h = window.location.hash.replace("#", "")
-  return (["lab", "compare", "locate", "library"] as View[]).includes(h as View)
+  return (["lab", "compare", "observe", "locate", "library"] as View[]).includes(h as View)
     ? (h as View)
     : "lab"
 }
@@ -68,14 +71,34 @@ export default function App() {
   const [personas, setPersonas] = useState<Persona[]>([])
   const [activeName, setActiveName] = useState("")
   const [alpha, setAlpha] = useState(0.8)
-  const [layer, setLayer] = useState(18)
+  const [layerSpec, setLayerSpec] = useState("18")
   const [mode, setMode] = useState<"trait" | "mix" | "neuron">("trait")
   const [locateMode, setLocateMode] = useState<LocateMode>("trait")
   const [mixItems, setMixItems] = useState<{ trait: string; weight: number }[]>([])
   const [specs, setSpecs] = useState<NeuronSpec[]>([])
   const [temperature, setTemperature] = useState(0.7)
   const [maxTokens, setMaxTokens] = useState(220)
-  const [messages, setMessages] = useState<Msg[]>([])
+  const [messages, setMessages] = useState<Msg[]>(() => {
+    // 会话持久化（L4）：刷新/重启后恢复上次对话
+    try {
+      const saved = localStorage.getItem("tt_session")
+      if (saved) return JSON.parse(saved) as Msg[]
+    } catch {
+      /* 坏数据就从头来 */
+    }
+    return []
+  })
+  const persistTimer = useRef<number | null>(null)
+  useEffect(() => {
+    if (persistTimer.current) window.clearTimeout(persistTimer.current)
+    persistTimer.current = window.setTimeout(() => {
+      try {
+        localStorage.setItem("tt_session", JSON.stringify(messages))
+      } catch {
+        /* 存不下就算了 */
+      }
+    }, 300)
+  }, [messages])
   const [toast, setToast] = useState<{
     open: boolean
     title: string
@@ -150,7 +173,7 @@ export default function App() {
   useEffect(() => {
     if (active) {
       setAlpha(active.alpha)
-      setLayer(active.layer)
+      setLayerSpec(String(active.layer))
     }
   }, [active])
 
@@ -180,8 +203,14 @@ export default function App() {
       return specs.length ? { mode: "neuron", specs } : { mode: "none" }
     }
     if (!active) return { mode: "none" }
-    return { mode: "trait", trait: active.name, alpha, layer }
-  }, [mode, specs, active, alpha, layer, mixItems])
+    const totalLayers = status?.layers ?? 32
+    const layers = parseLayers(layerSpec, totalLayers)
+    // 区间写法非法时回落到人格采集层
+    if (layers.length) {
+      return { mode: "trait", trait: active.name, alpha, layers }
+    }
+    return { mode: "trait", trait: active.name, alpha, layer: active.layer }
+  }, [mode, specs, active, alpha, layerSpec, mixItems, status?.layers])
 
   const addSpec = useCallback((s: NeuronSpec) => {
     setSpecs((cur) => [...cur.filter((x) => !(x.layer === s.layer && x.neuron === s.neuron)), s])
@@ -197,8 +226,8 @@ export default function App() {
     applyPersona,
     alpha,
     setAlpha,
-    layer,
-    setLayer,
+    layerSpec,
+    setLayerSpec,
     mode,
     setMode,
     mixItems,
@@ -328,6 +357,8 @@ export default function App() {
           <LabView ctx={ctx} />
         ) : view === "compare" ? (
           <CompareView ctx={ctx} />
+        ) : view === "observe" ? (
+          <ObserveView ctx={ctx} />
         ) : view === "locate" ? (
           <LocateView ctx={ctx} />
         ) : (
