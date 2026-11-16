@@ -595,14 +595,16 @@ class Engine:
         with self._busy("相关性扫描"):
             buf = {L: [] for L in layers}
             handles = []
-            for L in layers:
-                def h(module, args, L=L):
-                    buf[L].append(args[0].float().mean(dim=1).cpu())
-                mlp = dense_mlp(self.layers[L])
-                if mlp is None:
-                    raise RuntimeError(self.supports_neuron()[1])
-                handles.append(mlp.down_proj.register_forward_pre_hook(h))
+            # 注册循环必须在 try 内——某层 dense_mlp 为 None 时抛错，
+            # 已注册层的 hook 要能被 finally 摘掉（否则泄漏注入）
             try:
+                for L in layers:
+                    def h(module, args, L=L):
+                        buf[L].append(args[0].float().mean(dim=1).cpu())
+                    mlp = dense_mlp(self.layers[L])
+                    if mlp is None:
+                        raise RuntimeError(self.supports_neuron()[1])
+                    handles.append(mlp.down_proj.register_forward_pre_hook(h))
                 for group in ("target", "neutral"):
                     for t in pairs[group]:
                         enc = self.tok(t, return_tensors="pt", truncation=True,
@@ -656,12 +658,13 @@ class Engine:
         #    （逐层调 build_trait 会让同样的提示词重复跑 N 遍）
         caps = {L: [] for L in layers}
         handles = []
-        for L in layers:
-            def h(module, args, output, L=L):
-                x = output[0] if isinstance(output, tuple) else output
-                caps[L].append(x[:, -1, :].float().cpu())
-            handles.append(self.layers[L].register_forward_hook(h))
+        # 注册循环放进 try（与 scan 同理：注册途中抛错要能摘掉已注册的 hook）
         try:
+            for L in layers:
+                def h(module, args, output, L=L):
+                    x = output[0] if isinstance(output, tuple) else output
+                    caps[L].append(x[:, -1, :].float().cpu())
+                handles.append(self.layers[L].register_forward_hook(h))
             for group in ("target", "neutral"):
                 for t in pairs[group]:
                     enc = self.tok(t, return_tensors="pt", truncation=True,

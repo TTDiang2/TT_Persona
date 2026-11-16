@@ -58,10 +58,16 @@ async def _validation_handler(request: Request, exc: RequestValidationError):
             msg = "不能小于下限"
         elif "less than or equal" in msg:
             msg = "不能大于上限"
+        elif "valid list" in msg or "list" in msg:
+            msg = "必须是数组"
+        elif "valid integer" in msg:
+            msg = "必须是整数"
         elif "valid number" in msg or "float" in msg or "int" in msg:
             msg = "必须是数字"
         elif "Field required" in msg:
             msg = "缺少该字段"
+        elif "JSON decode error" in msg or "decode" in msg:
+            msg = "请求体不是合法 JSON"
         details.append(f"{loc}：{msg}")
     return JSONResponse(status_code=422,
                         content={"detail": "参数不合法——" + "；".join(details)})
@@ -629,7 +635,19 @@ def _combo_file(items):
             "layer": int(d["layer"]),
         })
         mtimes.append(f"{it['trait']}:{float(it.get('weight', 1.0)):.3f}:{int(p.stat().st_mtime)}")
-    h = hashlib.md5("|".join(sorted(mtimes)).encode()).hexdigest()[:10]
+    # 键里带上目标 GGUF 的维度——换模型后旧 combo 文件必须失效
+    # （否则 llama-server 启动报 n_embd 不匹配）
+    gguf_n = 0
+    gp = (engine.settings.get("gguf_path") or "").strip()
+    if gp and Path(gp).exists():
+        try:
+            gguf_n = int(cvec_convert.gguf_shape(gp)[0])
+        except Exception:
+            gguf_n = 0
+    if gguf_n and dim and gguf_n != dim:
+        raise HTTPException(409, f"人格向量是 {dim} 维，当前 GGUF 模型是 {gguf_n} 维——"
+                                 f"请先在对应 bf16 模型上重建全部人格，再转 GGUF。")
+    h = hashlib.md5(("|".join(sorted(mtimes)) + f"|gguf{gguf_n}").encode()).hexdigest()[:10]
     fname = f"__combo_{h}.cvec.gguf"
     for f in TRAIT_DIR.glob("__combo_*.cvec.gguf"):
         if f.name != fname:
