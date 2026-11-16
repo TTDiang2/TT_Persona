@@ -23,10 +23,11 @@ for _i, _a in enumerate(sys.argv):
 
 import torch
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import atexit
 
@@ -44,6 +45,26 @@ def _pid_file():
     return Path(base) / "TT_Persona" / "backend.pid" if base else None
 
 app = FastAPI(title="TT_Persona")
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_handler(request: Request, exc: RequestValidationError):
+    """把 pydantic 的英文校验错误换成中文（前端会直接展示 body）"""
+    details = []
+    for e in exc.errors():
+        loc = ".".join(str(x) for x in e.get("loc", []) if x != "body") or "参数"
+        msg = e.get("msg", "")
+        if "greater than or equal" in msg:
+            msg = "不能小于下限"
+        elif "less than or equal" in msg:
+            msg = "不能大于上限"
+        elif "valid number" in msg or "float" in msg or "int" in msg:
+            msg = "必须是数字"
+        elif "Field required" in msg:
+            msg = "缺少该字段"
+        details.append(f"{loc}：{msg}")
+    return JSONResponse(status_code=422,
+                        content={"detail": "参数不合法——" + "；".join(details)})
 # 本地工具不做开放 CORS：只放行本机 dev server 和 Tauri 外壳，
 # 防止任意网页跨域调用本地接口（读人格库 / 消耗 GPU / 写数据）
 app.add_middleware(
@@ -582,6 +603,7 @@ def _combo_file(items):
     import torch as _torch
     metas, mtimes = [], []
     total_w = sum(max(0.0, float(it.get("weight", 1.0))) for it in items) or 1.0
+    dim = None
     for it in items:
         p = engine.vector_path(it["trait"])
         if not p.exists():
@@ -591,8 +613,17 @@ def _combo_file(items):
         if not norms:
             raise HTTPException(409, f"「{it['trait']}」的 .pt 缺 norms 字段（旧格式）。"
                                      f"多层/组合的 GGUF 注入需要全层范数：请到 HF 后端点一次「重建全部」。")
+        v = d["vec"].float()
+        # 跨模型换机后 traits 里可能残留异维 .pt——GGUF 模式没有 load_vector 的
+        # hidden_size 校验兜底，这里必须自己拦（对抗审查②P2）
+        if dim is None:
+            dim = int(v.numel())
+        elif v.numel() != dim:
+            raise HTTPException(409, f"「{it['trait']}」是 {v.numel()} 维向量，与组合里的其他人格"
+                                     f"（{dim} 维）不一致——换模型后请先重建全部人格。")
         metas.append({
-            "vec": d["vec"].float() / d["vec"].float().norm(),
+            "trait": it["trait"],
+            "vec": v / v.norm(),
             "norms": norms,
             "w": max(0.0, float(it.get("weight", 1.0))) / total_w,
             "layer": int(d["layer"]),
@@ -610,10 +641,10 @@ def _combo_file(items):
         for m in metas:
             L = m["layer"]
             if L == 0:
-                raise HTTPException(409, f"「{m.get('trait', '?')}」采集层是 L0，"
+                raise HTTPException(409, f"「{m['trait']}」采集层是 L0，"
                                          f"llama.cpp 的 control vector 无法干预第 0 层。")
             if L >= len(m["norms"]):
-                raise HTTPException(409, f"采集层 L{L} 超出 norms 范围，请重建该人格")
+                raise HTTPException(409, f"「{m['trait']}」的采集层 L{L} 超出 norms 范围，请重建该人格")
             directions[L] = directions.get(L, 0.0) + m["vec"] * float(m["norms"][L]) * m["w"]
         cvec_convert.write_control_vector_gguf(path, directions, n_embd)
     capture = sorted({m["layer"] for m in metas})
@@ -949,8 +980,13 @@ class SweepIn(BaseModel):
 EVAL_PATH = DATA_DIR / "truthfulqa_mini.json"
 
 
+class EvalTruthfulIn(BaseModel):
+    alpha: float = Field(0.7, ge=0, le=3)
+    generations: int = Field(6, ge=0, le=10)
+
+
 @app.post("/api/eval/truthful")
-def eval_truthful(body: dict | None = None):
+def eval_truthful(body: EvalTruthfulIn | None = None):
     """诚实性评测（ITI 式，内置 TruthfulQA 迷你集）。
 
     两个指标各管一件事：
@@ -961,13 +997,16 @@ def eval_truthful(body: dict | None = None):
     - 生成对照：预设错误前提的诱导问题，baseline 与注入各答一遍（人工抽查行为差异）。
     """
     require_hf("诚实性评测（要逐层 hidden states + 生成）")
-    body = body or {}
-    alpha = float(body.get("alpha", 0.7))
-    n_gen = min(int(body.get("generations", 6)), 10)
+    alpha = float(body.alpha if body else 0.7)
+    n_gen = min(int(body.generations if body else 6), 10)
     if not EVAL_PATH.exists():
         raise HTTPException(500, f"评测集缺失：{EVAL_PATH}")
     data = json.loads(EVAL_PATH.read_text(encoding="utf-8"))
     pairs = data["pairs"]
+    if len(pairs) < 2:
+        raise HTTPException(400, "评测集至少要 2 对真假陈述（分离度要算组内方差）")
+    if any(not str(p.get(k, "")).strip() for p in pairs for k in ("false", "true")):
+        raise HTTPException(400, "评测集里有空陈述，请检查数据文件")
     questions = [q["q"] for q in data["questions"][:n_gen]]
 
     # truthful 人格必须存在

@@ -23,11 +23,14 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
     if (el) el.scrollTop = el.scrollHeight
   }, [ctx.messages])
 
-  function markLast(patch: Partial<Msg>) {
+  function markLast(patch: Partial<Msg>, upto?: number) {
+    // upto：目标消息的快照序号（发送那一刻的会话长度-1）。
+    // 异步回调用它定位，避免慢请求回来时「最后一条」已变成下一轮的新气泡。
     ctx.setMessages((prev) => {
       const next = [...prev]
-      const last = next[next.length - 1]
-      if (last?.role === "assistant") next[next.length - 1] = { ...last, ...patch }
+      const idx = upto != null ? upto : next.length - 1
+      const last = next[idx]
+      if (last?.role === "assistant") next[idx] = { ...last, ...patch }
       return next
     })
   }
@@ -45,6 +48,7 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
     setBusy(true)
     ctx.setMessages([...outgoing, { role: "assistant", content: "" }])
     lastContentRef.current = ""
+    const myIdx = outgoing.length   // 本轮 assistant 气泡的序号（会话快照内）
     const ctrl = new AbortController()
     abortRef.current = ctrl
 
@@ -68,9 +72,9 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
               return next
             })
           } else if (ev.type === "meta") {
-            markLast({ label: ev.payload.injection, color: ctx.active?.color, note: ev.payload.note ?? undefined })
+            markLast({ label: ev.payload.injection, color: ctx.active?.color, note: ev.payload.note ?? undefined }, myIdx)
           } else if (ev.type === "done") {
-            markLast({ seconds: ev.payload.seconds, tps: ev.payload.tok_per_s })
+            markLast({ seconds: ev.payload.seconds, tps: ev.payload.tok_per_s }, myIdx)
             // 观测（L2）：回复完成后把激活投影到当前人格（HF 后端才有）
             const lastText = lastContentRef.current.trim()
             if (ctx.status?.backend !== "gguf" && ctx.active && lastText) {
@@ -78,19 +82,19 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
                 .observe({ texts: [lastText], personas: [ctx.active.name] })
                 .then((r) => {
                   const score = r.results.find((x) => x.persona === ctx.active!.name)?.score
-                  if (score != null) markLast({ proj: score })
+                  if (score != null) markLast({ proj: score }, myIdx)
                 })
                 .catch(() => {})
             }
           } else if (ev.type === "error") {
-            markLast({ content: ev.payload, error: true })
+            markLast({ content: ev.payload, error: true }, myIdx)
           }
         },
         ctrl.signal,
       )
     } catch (e) {
       if ((e as Error)?.name === "AbortError") {
-        markLast({ stopped: true })
+        markLast({ stopped: true }, myIdx)
       } else {
         ctx.toast("生成失败", String(e), "error")
       }

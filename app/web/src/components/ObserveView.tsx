@@ -193,21 +193,26 @@ function ProjectTab({
       }))
   }, [seqMode, rows, selected, seqTexts])
 
-  // 会话历史曲线：实验台每轮回复的投影徽章（按人格分组）
+  // 会话历史曲线：实验台每轮回复的投影徽章。
+  // 人格匹配用严格相等——startsWith 会把 evil/evil2 这类前缀人格串进同一条线；
+  // 只在「单人格连续会话」下渲染（多人格混切的会话各点语义不同轴，画出来是误导）。
   const sessionSeries = useMemo(() => {
-    const withProj = ctx.messages.filter((m) => m.proj != null)
-    if (withProj.length < 2) return []
-    return [...new Set(withProj.map((m) => m.label?.split(" ·")[0] ?? ""))]
-      .map((label) => {
-        const name =
-          ctx.personas.find((p) => p.label === label || p.name === label)?.name ?? label
-        const pts = withProj.filter((m) => m.proj != null && (m.label ?? "").startsWith(label))
-        return {
-          name,
-          color: colorOf(name),
-          points: pts.map((m) => m.proj!),
-        }
-      })
+    const projMsgs = ctx.messages.filter((m) => m.proj != null)
+    if (projMsgs.length < 2) return []
+    const labels = new Set(
+      projMsgs.map((m) => (m.label ?? "").split(" ·")[0]).filter(Boolean),
+    )
+    if (labels.size !== 1) return []
+    const label = [...labels][0]
+    const p = ctx.personas.find((x) => x.label === label || x.name === label)
+    const name = p?.name ?? label
+    return [
+      {
+        name,
+        color: colorOf(name),
+        points: projMsgs.map((m) => m.proj!),
+      },
+    ]
   }, [ctx.messages, ctx.personas])
 
   return (
@@ -656,7 +661,8 @@ function TruthfulTab({ ctx, disabled }: { ctx: Ctx; disabled: boolean }) {
         <div className="text-[11px] leading-relaxed text-[#78716C]">
           内置「truthful」方向 + 24 对真/假陈述 + 10 道诱导题。
           <br />
-          分离度 d′ = 真/假陈述投影均值差 ÷ 离散度；注入后提升说明干预有效。
+          d′ 只衡量方向判别质量（baseline 下读）；干预是否生效看
+          <b>真方向位移</b>与下方生成对照。
         </div>
         <div className="ml-auto flex items-end gap-2">
           <div className="w-28">

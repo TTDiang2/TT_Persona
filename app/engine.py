@@ -352,21 +352,23 @@ class Engine:
         """返回 (handles, 描述字符串)。
 
         任何分支中途失败都要先摘掉已注册的 hook 再抛——否则泄漏的注入
-        会一直作用到 reload（复审 P2-6）。
+        会一直作用到 reload。注意 handles 由外层创建并传入 _install 追加，
+        这样异常时外层才拿得到已注册的部分（上轮把列表放在 _install 里
+        局部创建，异常时外层遍历的是空列表，等于没修——对抗审查②P1）。
         """
-        handles, desc = [], ""
+        handles = []
         try:
-            handles, desc = self._install(injection)
+            desc = self._install(injection, handles)
             return handles, desc
         except Exception:
             for h in handles:
                 h.remove()
             raise
 
-    def _install(self, injection):
-        handles, desc = [], ""
+    def _install(self, injection, handles):
+        desc = ""
         if not injection or injection.get("mode") in (None, "none"):
-            return handles, "baseline"
+            return "baseline"
 
         if injection["mode"] == "trait":
             name = injection["trait"]
@@ -446,7 +448,7 @@ class Engine:
             parts = [f"L{s['layer']}N{s['neuron']}{s.get('op','add')[0]}{float(s.get('dose',0)):+.1f}"
                      for s in injection.get("specs", [])]
             desc = " ".join(parts)
-        return handles, desc
+        return desc
 
     # ------------------------------------------------------------ 人格向量
 

@@ -246,7 +246,7 @@ curl -X POST http://127.0.0.1:8791/api/personas/evil/convert \
 
 关键机制（改这块前先懂）：
 
-- **剂量映射**：cvec 文件里写 `单位向量 × ‖r‖(L)`，llama 侧 `strength == α`。文件张量 `direction.{L+1}` 对应 0-based 第 L 层的 block 输出（llama.cpp 1-based）。
+- **剂量映射**：cvec 文件里写 `单位向量 × ‖r‖(L)`，llama 侧 `strength == α`。文件张量 `direction.{L}` 用 **0-based** 层号（b9284 的 `tensors[il] ← 槽 il-1`，所以 direction.{L} 落在 block L 输出，与 HF forward_hook 逐块对齐；`direction.{L+1}` 是旧格式 v1，会偏一层，文件带 tt_persona.format=1 会被拒绝并引导重转）。
 - **懒重启**：llama.cpp 的控制向量只能启动时设置。注入参数（人格/α/组合）的签名变了，下次对话前自动重启 llama-server（5~30s）。
 - **进程管理**：PID 文件 + 进程名核验清理孤儿（父进程被硬杀时 atexit 不跑，孤儿占着端口会让新进程白跑——Windows 允许多重绑定同一端口）；`--control-vector-scaled` 的 `FNAME:SCALE` 按冒号切分且必须恰好两段，所以 spawn 时 cwd 设为 traits 目录、传相对文件名。
 - **思考模式**：Qwen3.5 默认输出 `reasoning_content`，桥接层传 `chat_template_kwargs.enable_thinking=false` 关掉（b9284 支持），并兜底跳过 reasoning 增量。

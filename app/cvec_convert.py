@@ -4,12 +4,15 @@ cvec_convert.py -- 人格向量 → llama.cpp control vector GGUF 转换器。
 GGUF 后端只消费向量：llama-server 用 `--control-vector-scaled 文件:强度` 注入，
 不接受神经元级干预（物理上没有 down_proj 访问 API），所以这里是唯一的向量通道。
 
-格式（对齐 llama.cpp common/common.cpp 的解析代码）：
-  - 张量名 `direction.{N}`，N 是 1-based 层号（1..n_layer，0 非法）
+格式（对齐 llama.cpp b9284 的 common/common.cpp + src/llama-adapter.cpp）：
+  - 张量名 `direction.{L}`，L 是 **0-based** 层号（1..n_layer-1；0 非法——
+    llama 的 tensors[0] 恒为 null，block 0 不能注入）
   - F32、一维、n_embd 个元素；同一文件里所有方向长度一致
-  - 我们在 bf16 侧把向量加在 0-based 第 L 层 block 的输出上；
-    llama.cpp 的 build_cvec 也在 block il 输出后加 tensors[il]，
-    文件里 direction.{L+1} 落到 tensors[L] —— 所以直接写 direction.{L+1}
+  - 我们在 bf16 侧把向量加在 0-based 第 L 层 block 的输出上（engine.forward_hook）；
+    llama.cpp 的 apply() 把文件第 k-1 块写进 tensors[k]（tensors[il] ← 槽 il-1），
+    build_cvec 在 block il 输出后加 tensors[il] —— 所以直接写 `direction.{L}`，
+    与 HF 侧逐块对齐（这是 cvec 格式 v2；v1 写 direction.{L+1} 会偏一层，
+    文件带 tt_persona.format=1 会被拒绝，见 cvec_layers）
 
 剂量语义：文件里写的是 `单位向量 × 残差中位范数(L)`，
 于是 llama 侧的 strength 就等于 bf16 侧的 α（相对剂量，跨后端同义）。
@@ -101,13 +104,14 @@ def gguf_shape(path):
 
 
 def write_control_vector_gguf(out_path, directions, n_embd):
-    """写出 control-vector GGUF。
+    """写出 control-vector GGUF（格式 v2）。
 
-    directions: {layer_1based: torch.Tensor 或 np.ndarray(float32, [n_embd])}
+    directions: {layer_0based: torch.Tensor 或 np.ndarray(float32, [n_embd])}
+      层号 0-based（1..n_layer-1；0 非法——llama 的 tensors[0] 恒 null）。
     """
     for L, vec in directions.items():
         if not (1 <= L):
-            raise ValueError(f"层号必须 ≥1（1-based），得到 {L}")
+            raise ValueError(f"层号必须 ≥1（0-based，block 0 不能注入），得到 {L}")
         v = torch.as_tensor(vec, dtype=torch.float32).flatten()
         if v.numel() != n_embd:
             raise ValueError(f"direction.{L} 长度 {v.numel()} ≠ n_embd {n_embd}")

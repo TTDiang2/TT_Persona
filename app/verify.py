@@ -343,8 +343,10 @@ def main():
         if st.get("backend") == "gguf":
             return "跳过（GGUF 后端不支持）"
         s, r = http_status("/api/eval/truthful", {"alpha": 0.7, "generations": 0}, base=base)
+        if s == 409:
+            return f"跳过（{str(r.get('detail', 'truthful 人格未建'))[:60]}）"
         if s != 200:
-            return f"跳过（truthful 人格未建：{str(r.get('detail', r))[:50]}）"
+            raise RuntimeError(f"诚实评测端点异常 HTTP {s}：{str(r.get('detail', r))[:120]}")
         dp = r["base"]["d_prime"]
         if dp < 0.5:
             raise RuntimeError(f"truthful 方向判别力不足：d'={dp}（应 >0.5），需重建该人格")
