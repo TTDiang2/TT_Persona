@@ -14,6 +14,9 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
   const [busy, setBusy] = useState(false)
   const scroller = useRef<HTMLDivElement>(null)
   const abortRef = useRef<AbortController | null>(null)
+  // 最新 assistant 回复的滚动文本——投影用它，SSE 回调闭包里的 ctx.messages 是
+  // 过期快照（复审 P1-4），state 读不到本轮内容
+  const lastContentRef = useRef("")
 
   useEffect(() => {
     const el = scroller.current
@@ -41,6 +44,7 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
     setInput("")
     setBusy(true)
     ctx.setMessages([...outgoing, { role: "assistant", content: "" }])
+    lastContentRef.current = ""
     const ctrl = new AbortController()
     abortRef.current = ctrl
 
@@ -55,6 +59,7 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
         },
         (ev) => {
           if (ev.type === "delta") {
+            lastContentRef.current += ev.payload
             ctx.setMessages((prev) => {
               const next = [...prev]
               const last = next[next.length - 1]
@@ -67,8 +72,8 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
           } else if (ev.type === "done") {
             markLast({ seconds: ev.payload.seconds, tps: ev.payload.tok_per_s })
             // 观测（L2）：回复完成后把激活投影到当前人格（HF 后端才有）
-            if (ctx.status?.backend !== "gguf" && ctx.active) {
-              const lastText = ctx.messages[ctx.messages.length - 1]?.content ?? ""
+            const lastText = lastContentRef.current.trim()
+            if (ctx.status?.backend !== "gguf" && ctx.active && lastText) {
               void api
                 .observe({ texts: [lastText], personas: [ctx.active.name] })
                 .then((r) => {

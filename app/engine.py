@@ -349,7 +349,21 @@ class Engine:
     # ------------------------------------------------------------ 注入
 
     def install(self, injection):
-        """返回 (handles, 描述字符串)"""
+        """返回 (handles, 描述字符串)。
+
+        任何分支中途失败都要先摘掉已注册的 hook 再抛——否则泄漏的注入
+        会一直作用到 reload（复审 P2-6）。
+        """
+        handles, desc = [], ""
+        try:
+            handles, desc = self._install(injection)
+            return handles, desc
+        except Exception:
+            for h in handles:
+                h.remove()
+            raise
+
+    def _install(self, injection):
         handles, desc = [], ""
         if not injection or injection.get("mode") in (None, "none"):
             return handles, "baseline"

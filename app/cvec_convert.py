@@ -121,6 +121,7 @@ def write_control_vector_gguf(out_path, directions, n_embd):
         ("general.name", T_STR, Path(out_path).stem),
         ("general.file_type", T_U32, 0),  # 0 = 全 F32
         ("general.alignment", T_U32, ALIGNMENT),
+        ("tt_persona.format", T_U32, CVEC_FORMAT),
         ("tt_persona.direction_layers", T_STR,
          ",".join(str(L) for L, _ in ordered)),
     ]
@@ -174,9 +175,25 @@ def write_control_vector_gguf(out_path, directions, n_embd):
 
 # ---------------------------------------------------------------- 人格转换
 
+# cvec 格式版本：
+#   1（已废弃）= direction.{L+1}——对 b9284 的 apply()（tensors[il] ← 槽 il-1）
+#              来说是「加在 block L+1」+ range 过滤错位，静默注入错层
+#   2（现行）   = direction.{L}，L 为 0-based HF 层号（tensors[L] 在 block L 输出，
+#              与 HF forward_hook 逐块对齐）；L=0 不可注入（tensors[0] 恒为 null）
+CVEC_FORMAT = 2
+
+
 def cvec_layers(path):
-    """读 cvec 文件携带的 1-based 层号列表（server 决定 layer-range 用）"""
+    """读 cvec 文件携带的 0-based 层号列表（server 决定 layer-range 用）。
+
+    旧格式（format=1，索引错位）直接拒绝，引导重转。
+    """
     _, _, kv = read_header(path)
+    fmt = int(kv.get("tt_persona.format", 1))
+    if fmt < CVEC_FORMAT:
+        raise RuntimeError(
+            f"{Path(path).name} 是旧格式 control vector（层索引错位，注入会偏一层），"
+            f"请对该人格重新点「转 GGUF」。")
     s = kv.get("tt_persona.direction_layers", "")
     layers = sorted({int(x) for x in s.split(",") if str(x).strip().isdigit()})
     if not layers:
@@ -188,9 +205,10 @@ def convert_persona(name, gguf_path, engine, out_dir=None, norm=None):
     """traits/<name>.pt → traits/<name>.cvec.gguf。
 
     多层铺法：有全层残差范数（引擎实测或 .pt 的 norms 字段）时铺全部层——
-    每层 direction.{L+1} = 单位向量 × ‖r_L‖，llama 侧用 --control-vector-layer-range
-    选生效范围，strength 仍 == α。旧 .pt 只有单层 norm → 只写采集层（向后兼容）。
-
+    每层 direction.{L} = 单位向量 × ‖r_L‖（L 为 0-based 层号；llama.cpp 的
+    tensors[L] 在 block L 输出处应用，与 HF forward_hook 逐块对齐），llama 侧用
+    --control-vector-layer-range 选生效范围，strength 仍 == α。
+    旧 .pt 只有单层 norm → 只写采集层（向后兼容）。
     残差范数来源优先级：
       1. 显式传入 norm（CLI 用，单层）
       2. bf16 引擎在线实测全层（engine 就绪且维度一致）
@@ -212,21 +230,23 @@ def convert_persona(name, gguf_path, engine, out_dir=None, norm=None):
         raise RuntimeError(
             f"「{name}」是 {dim} 维向量，GGUF 模型是 {n_embd} 维（embedding_length）。"
             f"向量跟模型绑定：请先在对应 bf16 模型上重建人格（人格库 → 重建全部），再转换。")
-    if layer0 + 1 > n_layer:
+    if layer0 >= n_layer:
         raise RuntimeError(f"注入层 L{layer0} 超出 GGUF 模型层数（{n_layer} 层）")
 
+    vec_unit = vec / vec.norm()
     directions = None
     if norm is None and hasattr(engine, "state") and engine.state == "ready" \
             and engine.cfg is not None \
             and int(getattr(engine.cfg, "hidden_size", 0) or 0) == dim:
         all_norms = engine.residual_norms_all()
-        n = min(len(all_norms), n_layer)
-        directions = {L + 1: vec / vec.norm() * float(all_norms[L]) for L in range(n)}
+        # tensors[L] 对应 block L；L=0 无法注入（llama.cpp tensors[0] 恒为 null）
+        directions = {L: vec_unit * float(all_norms[L])
+                      for L in range(1, min(len(all_norms), n_layer))}
     if directions is None:
         norms = d.get("norms")
         if isinstance(norms, (list, tuple)) and len(norms) >= 1:
-            n = min(len(norms), n_layer)
-            directions = {L + 1: vec / vec.norm() * float(norms[L]) for L in range(n)}
+            directions = {L: vec_unit * float(norms[L])
+                          for L in range(1, min(len(norms), n_layer))}
     if directions is None:
         if norm is None:
             norm = d.get("norm")
@@ -234,13 +254,17 @@ def convert_persona(name, gguf_path, engine, out_dir=None, norm=None):
             raise RuntimeError(
                 f"「{name}」缺少残差范数标定：GGUF 后端下量不到，请切回 HF 后端点一次"
                 f"「重建全部」或重新保存该人格。")
-        directions = {layer0 + 1: vec / vec.norm() * float(norm)}
+        if layer0 == 0:
+            raise RuntimeError(
+                f"「{name}」的采集层是 L0，llama.cpp 的 control vector 无法干预第 0 层。")
+        directions = {layer0: vec_unit * float(norm)}
 
     out = Path(out_dir or Path(p).parent) / f"{name}.cvec.gguf"
     write_control_vector_gguf(out, directions, n_embd)
-    return {"ok": True, "path": str(out), "layer": layer0 + 1,
+    return {"ok": True, "path": str(out), "layer": layer0,
             "layers": sorted(directions.keys()), "multi": len(directions) > 1,
-            "n_embd": n_embd, "norm": round(float(directions[layer0 + 1].norm()), 3)}
+            "n_embd": n_embd, "norm": round(float(directions[layer0].norm()), 3)
+            if layer0 in directions else None}
 
 
 def main(argv):

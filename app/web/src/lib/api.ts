@@ -97,18 +97,19 @@ export type SweepResult = {
   }[]
 }
 
-/** "14, 18, 22-26" → [14,18,22,23,24,25,26]，去重、排序、过滤越界（多层注入的层写法） */
+/** "14, 18, 22-26" → [14,18,22,23,24,25,26]，去重、排序、过滤越界（多层注入的层写法）。
+ *  区间正则整体扫描——"16 - 24" 这类带空格的区间不会被拆成两个离散层。 */
 export const parseLayers = (s: string, max: number) => {
   const out = new Set<number>()
-  for (const part of s.split(/[,，\s]+/).filter(Boolean)) {
-    const m = part.match(/^(\d+)\s*[-~]\s*(\d+)$/)
-    if (m) {
+  const tokenRe = /(\d+)\s*[-~]\s*(\d+)|(\d+)/g
+  for (const m of s.matchAll(tokenRe)) {
+    if (m[1] !== undefined) {
       const [a, b] = [Number(m[1]), Number(m[2])]
       for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
         if (i >= 0 && i < max) out.add(i)
       }
     } else {
-      const v = Number(part)
+      const v = Number(m[3])
       if (Number.isInteger(v) && v >= 0 && v < max) out.add(v)
     }
   }

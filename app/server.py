@@ -28,6 +28,8 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import atexit
+
 import config as app_config
 import cvec_convert
 from engine import DATA_DIR, TRAIT_DIR, engine
@@ -35,6 +37,11 @@ from gguf_backend import gguf
 
 META_PATH = DATA_DIR / "personas.json"
 DIST = Path(__file__).resolve().parent / "web" / "dist"
+
+
+def _pid_file():
+    base = os.environ.get("APPDATA")
+    return Path(base) / "TT_Persona" / "backend.pid" if base else None
 
 app = FastAPI(title="TT_Persona")
 # 本地工具不做开放 CORS：只放行本机 dev server 和 Tauri 外壳，
@@ -169,6 +176,14 @@ def _gguf_boot():
 
 @app.on_event("startup")
 def _startup():
+    # 写 PID：桌面版托盘「退出」靠它把后端一起带走
+    pf = _pid_file()
+    try:
+        if pf:
+            pf.parent.mkdir(parents=True, exist_ok=True)
+            pf.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
     discover()
     if gguf_mode():
         threading.Thread(target=_gguf_boot, daemon=True).start()
@@ -176,6 +191,18 @@ def _startup():
         # HF 模式：清掉上次硬杀留下的 llama-server（占着显存和 gguf_port）
         gguf._kill_stale()
         engine.load_async()
+
+
+def _cleanup_pid():
+    try:
+        pf = _pid_file()
+        if pf and pf.exists() and pf.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            pf.unlink()
+    except Exception:
+        pass
+
+
+atexit.register(_cleanup_pid)
 
 
 @app.get("/api/status")
@@ -546,12 +573,14 @@ def convert_persona_ep(name: str, body: dict | None = None):
 def _combo_file(items):
     """把 multi 组合编译成单个 cvec 文件（GGUF 用）。
 
-    每根向量只放它自己的采集层：direction.{L+1} = 单位向量 × ‖r_L‖ × (w/Σw)，
+    每根向量只放它自己的采集层：direction.{L} = 单位向量 × ‖r_L‖ × (w/Σw)，
     strength 统一用 α —— 与 HF multi 的「权重归一 × α」语义严格一致。
-    文件名带源 .pt 的最大 mtime，人格重建后自动换名重编（旧的清掉）。
+    同一采集层有多根向量时先加权求和（HF 侧也是叠加）。
+    文件名含全部 (trait, weight, mtime) 的 md5——人格重建或改权重自动换名重编。
     """
+    import hashlib
     import torch as _torch
-    metas, mt = [], 0
+    metas, mtimes = [], []
     total_w = sum(max(0.0, float(it.get("weight", 1.0))) for it in items) or 1.0
     for it in items:
         p = engine.vector_path(it["trait"])
@@ -568,8 +597,9 @@ def _combo_file(items):
             "w": max(0.0, float(it.get("weight", 1.0))) / total_w,
             "layer": int(d["layer"]),
         })
-        mt = max(mt, int(p.stat().st_mtime))
-    fname = f"__combo_{mt}.cvec.gguf"
+        mtimes.append(f"{it['trait']}:{float(it.get('weight', 1.0)):.3f}:{int(p.stat().st_mtime)}")
+    h = hashlib.md5("|".join(sorted(mtimes)).encode()).hexdigest()[:10]
+    fname = f"__combo_{h}.cvec.gguf"
     for f in TRAIT_DIR.glob("__combo_*.cvec.gguf"):
         if f.name != fname:
             f.unlink()
@@ -579,19 +609,33 @@ def _combo_file(items):
         directions = {}
         for m in metas:
             L = m["layer"]
-            if L + 1 > len(m["norms"]):
+            if L == 0:
+                raise HTTPException(409, f"「{m.get('trait', '?')}」采集层是 L0，"
+                                         f"llama.cpp 的 control vector 无法干预第 0 层。")
+            if L >= len(m["norms"]):
                 raise HTTPException(409, f"采集层 L{L} 超出 norms 范围，请重建该人格")
-            directions[L + 1] = m["vec"] * float(m["norms"][L]) * m["w"]
+            directions[L] = directions.get(L, 0.0) + m["vec"] * float(m["norms"][L]) * m["w"]
         cvec_convert.write_control_vector_gguf(path, directions, n_embd)
     capture = sorted({m["layer"] for m in metas})
     return fname, capture
+
+
+def _stored_layer(name):
+    """读 .pt 里保存的采集层（GGUF 模式下 engine 不加载，只能这样拿）"""
+    import torch as _torch
+    p = engine.vector_path(name)
+    try:
+        d = _torch.load(p, map_location="cpu", weights_only=False)
+        return int(d["layer"])
+    except Exception:
+        raise HTTPException(409, f"「{name}」的向量文件读不了：请到 HF 后端重建该人格。")
 
 
 def cvec_args_for(injection):
     """把注入参数编译成 (相对文件名, strength) 列表 + 描述 + 注入层（0-based）。
 
     strength == bf16 侧的 α（残差范数已在文件里按层烘焙，剂量语义跨后端一致）。
-    返回 (args, desc, wanted_layers)；multi 返回 wanted=采集层集合（只用于定 range 界）。
+    返回 (args, desc, wanted_layers, discrete_ok)；multi 返回 wanted=采集层集合。
     """
     if not injection or injection.get("mode") in (None, "none"):
         return [], "baseline", [], False
@@ -604,7 +648,7 @@ def cvec_args_for(injection):
             wanted = sorted({int(x) for x in layers})
         else:
             layer = injection.get("layer")
-            wanted = [int(layer) if layer is not None else 18]
+            wanted = [int(layer) if layer is not None else _stored_layer(name)]
         return [(f"{name}.cvec.gguf", alpha)], \
             f"{name} · {engine.describe_layers(wanted)} · GGUF · α={alpha:.2f}", wanted, False
     if mode == "multi":
@@ -624,14 +668,17 @@ def cvec_args_for(injection):
 def _gguf_layer_plan(wanted, cvec_file, strict=True):
     """把 0-based 注入层集合编译成 llama 的 --control-vector-layer-range。
 
-    返回 (layer_range or None, 层数)。
+    cvec 格式 v2：文件里 direction.{L} 直接落在 llama 的 tensors[L]，即 block L
+    的输出（与 HF forward_hook 逐块对齐），所以 range 直传 HF 层号（0-based，
+    含端点）。返回 (layer_range or None, 层数)。
+
     strict=True（trait）：离散多层 → 409（llama.cpp 层范围是单一连续区间），
       并校验文件已烘这些层。
     strict=False（multi 编译文件）：direction 只存在于各采集层，range 取
       [min, max] 界即可，中间层为 null 无副作用，不做离散/缺失检查。
     """
     import cvec_convert as cc
-    file_layers = cc.cvec_layers(cvec_file)          # 1-based
+    file_layers = cc.cvec_layers(cvec_file)          # 0-based（格式 v2）
     if not wanted:
         return None, len(file_layers)
     if any(L == 0 for L in wanted):
@@ -639,13 +686,12 @@ def _gguf_layer_plan(wanted, cvec_file, strict=True):
                                  "不含 block 0）。请从第 1 层起选。")
     if not strict:
         return [min(wanted), max(wanted)], len(wanted)
-    file_0 = {L - 1 for L in file_layers}
-    missing = [L for L in wanted if L not in file_0]
+    file_set = set(file_layers)
+    missing = [L for L in wanted if L not in file_set]
     if missing:
-        raise HTTPException(409, f"cvec 文件只烘了 {len(file_layers)} 层方向"
-                                 f"（{'旧格式' if len(file_layers) == 1 else '部分层缺失'}），"
-                                 f"缺少 L{','.join(map(str, missing))}。请对该人格重新点「转 GGUF」"
-                                 f"（新版会铺全部层），再试多层注入。")
+        raise HTTPException(409, f"cvec 文件缺少 L{','.join(map(str, missing))} 的方向"
+                                 f"（文件已烘 {len(file_layers)} 层）。"
+                                 f"请对该人格重新点「转 GGUF」。")
     a, b = min(wanted), max(wanted)
     if b - a + 1 != len(wanted):
         raise HTTPException(409, f"GGUF 的层范围只支持连续区间（如 16-24），"
@@ -870,6 +916,8 @@ def observe(body: ObserveIn):
     require_hf("人格投影观测（要逐层 hidden states）")
     if not body.texts:
         raise HTTPException(400, "texts 不能为空")
+    if any(not isinstance(t, str) or not t.strip() for t in body.texts):
+        raise HTTPException(400, "每条文本都要是非空字符串")
     meta = discover()
     names = body.personas or [n for n, m in meta.items() if m.get("kind") != "neuron"]
     personas = []
@@ -928,6 +976,10 @@ def sweep(body: SweepIn):
                     done = payload
                 elif kind == "error":
                     err = payload
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))   # 模型未就绪等（require 在首次 next 抛出）
+        except Exception as e:
+            raise HTTPException(400, f"扫描失败：{type(e).__name__}: {str(e)[:200]}")
         finally:
             gen.close()
         results.append({"alpha": round(float(alpha), 2), "text": text,

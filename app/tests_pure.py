@@ -54,7 +54,8 @@ def _make_fake_model(path, n_embd, n_layer):
 
 
 def t_cvec_roundtrip():
-    from cvec_convert import gguf_shape, read_header, write_control_vector_gguf
+    import cvec_convert as cc
+    from cvec_convert import read_header, write_control_vector_gguf
 
     n_embd = 64
     vec = torch.randn(n_embd)
@@ -65,12 +66,12 @@ def t_cvec_roundtrip():
         # shape 读取（模拟读目标模型）
         ver, nt, kv = read_header(out)
         expect(nt == 1, f"张量数 {nt}")
+        expect(kv["tt_persona.format"] == cc.CVEC_FORMAT, kv.get("tt_persona.format"))
         expect(kv["tt_persona.direction_layers"] == "19", kv.get("tt_persona.direction_layers"))
         # 数据区逐字节验证：offset 指向的 8 个 float 与写入一致
         with open(out, "rb") as f:
             data = f.read()
         # 手工找张量偏移：KV+info 之后按 32 对齐（与写入端一致的重算逻辑）
-        import cvec_convert as cc
         name = b"direction.19"
         info_len = 8 + len(name) + 4 + 8 + 4 + 8
         kv_len = sum(
@@ -78,6 +79,7 @@ def t_cvec_roundtrip():
             for k, vt, v in [("general.architecture", cc.T_STR, "control-vector"),
                              ("general.name", cc.T_STR, "t.cvec"),
                              ("general.file_type", cc.T_U32, 0),
+                             ("tt_persona.format", cc.T_U32, cc.CVEC_FORMAT),
                              ("general.alignment", cc.T_U32, 32),
                              ("tt_persona.direction_layers", cc.T_STR, "19")])
         data_start = (24 + kv_len + info_len + 31) // 32 * 32
@@ -151,7 +153,9 @@ def t_convert_bakes_norm():
                 return pt
 
         r = cc.convert_persona("p", str(target), Shim())
-        expect(r["layer"] == 5, f"0-based L4 → direction.5，得到 {r['layer']}")
+        # 格式 v2：direction 键 = 0-based 层号（b9284 的 tensors[il] ← 槽 il-1）
+        expect(r["layer"] == 4, f"L4 → direction.4，得到 {r['layer']}")
+        expect(cc.cvec_layers(td / "p.cvec.gguf") == [4], "cvec_layers 应返回 0-based [4]")
         expect(abs(r["norm"] - 9.0) < 1e-6, f"norm={r['norm']}")
         out = cc.read_header(td / "p.cvec.gguf")
         expect(out[1] == 1, "转换产物应有 1 个方向张量")

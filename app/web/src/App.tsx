@@ -79,10 +79,20 @@ export default function App() {
   const [temperature, setTemperature] = useState(0.7)
   const [maxTokens, setMaxTokens] = useState(220)
   const [messages, setMessages] = useState<Msg[]>(() => {
-    // 会话持久化（L4）：刷新/重启后恢复上次对话
+    // 会话持久化（L4）：刷新/重启后恢复上次对话；坏 schema 直接丢弃
     try {
       const saved = localStorage.getItem("tt_session")
-      if (saved) return JSON.parse(saved) as Msg[]
+      if (saved) {
+        const arr = JSON.parse(saved)
+        if (Array.isArray(arr)) {
+          return arr.filter(
+            (m): m is Msg =>
+              !!m &&
+              (m.role === "user" || m.role === "assistant") &&
+              typeof m.content === "string",
+          )
+        }
+      }
     } catch {
       /* 坏数据就从头来 */
     }

@@ -93,7 +93,6 @@ fn spawn_backend() {
     let _ = std::fs::create_dir_all(&dir);
     let log_path = dir.join("backend.log");
     rotate_log(&log_path);
-
     let mut cmd = Command::new(&python);
     cmd.arg(&server).stdin(Stdio::null());
     match OpenOptions::new().create(true).append(true).open(&log_path) {
@@ -131,6 +130,33 @@ fn spawn_backend() {
     }
 }
 
+/// 托盘「退出」时把托管的 python 后端一起结束（孤儿会一直占显存）
+fn kill_backend() {
+    let pid_path = appdata_dir().join("llama-server.pid");
+    let pid_file = appdata_dir().join("backend.pid");
+    for path in [pid_file, pid_path] {
+        let pid = match std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            Some(p) => p,
+            None => continue,
+        };
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = Command::new("kill").arg(pid.to_string()).output();
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if backend_up() {
@@ -152,7 +178,10 @@ pub fn run() {
             let quit = MenuItem::with_id(app, "quit", "退出 TT_Persona", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
             TrayIconBuilder::with_id("main")
-                .icon(app.default_window_icon().expect("missing icon").clone())
+                .icon(match app.default_window_icon() {
+                    Some(icon) => icon.clone(),
+                    None => tauri::image::Image::new(&[0, 0, 0, 255], 1, 1)?,
+                })
                 .tooltip("TT_Persona")
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -163,6 +192,8 @@ pub fn run() {
                         }
                     }
                     "quit" => {
+                        // 托盘退出也把托管的 python 后端带走，别让它占着 8.5GB 显存
+                        kill_backend();
                         app.exit(0);
                     }
                     _ => {}
