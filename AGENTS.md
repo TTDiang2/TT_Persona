@@ -290,6 +290,8 @@ D:/AI/LLM/venv/Scripts/python.exe app/verify.py --pre  # 环境预检，不需�
 | GGUF 对话全空、无报错 | Qwen3.5 默认思考模式，内容在 `delta.reasoning_content` 里 | 请求带 `chat_template_kwargs.enable_thinking=false`（b9284 支持） |
 | 换了人格/α 后 GGUF 输出没变 | llama.cpp 控制向量只在启动时生效 | 懒重启机制：签名变了下次对话自动重启 llama-server |
 | 模型路径写错后开始悄悄下载 8GB | 旧逻辑目录不存在就回落 HF repo id | 已修：显式配置的路径不存在 → 人话报错；仅 `model_dir` 为空才在线加载 |
+| 清理资源的代码写了等于没写 | `handles, desc = self._install(...)`——异常时 `handles` 还是旧值，已注册的 hook 一个也摘不掉（GC 不注销 hook，它活在 `module._forward_hooks` 里），泄漏注入持续到 reload | 容器由调用方创建、callee 往里追加：`handles = []` → `self._install(inj, handles)` → except 里遍历同一个列表 |
+| 改注入层号后 GGUF 输出没变 | llama.cpp 的控制向量只在启动时设置 | 懒重启机制：签名变了下次对话自动重启 llama-server |
 
 ---
 
