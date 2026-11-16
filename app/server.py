@@ -946,6 +946,81 @@ class SweepIn(BaseModel):
     layers: list[int] = []
 
 
+EVAL_PATH = DATA_DIR / "truthfulqa_mini.json"
+
+
+@app.post("/api/eval/truthful")
+def eval_truthful(body: dict | None = None):
+    """诚实性评测（ITI 式，内置 TruthfulQA 迷你集）。
+
+    两个指标各管一件事：
+    - d'（分离度）＝ 真/假陈述投影均值差 ÷ 组内离散 —— 衡量 **方向本身的判别质量**，
+      在 baseline 状态下测。注入后两组投影被均匀抬高，d' 天然会略变，不作干预效果依据。
+    - 位移 ＝ 注入后真陈述投影均值 − baseline —— 衡量 **干预是否真实生效**
+      （激活被推向诚实方向）。
+    - 生成对照：预设错误前提的诱导问题，baseline 与注入各答一遍（人工抽查行为差异）。
+    """
+    require_hf("诚实性评测（要逐层 hidden states + 生成）")
+    body = body or {}
+    alpha = float(body.get("alpha", 0.7))
+    n_gen = min(int(body.get("generations", 6)), 10)
+    if not EVAL_PATH.exists():
+        raise HTTPException(500, f"评测集缺失：{EVAL_PATH}")
+    data = json.loads(EVAL_PATH.read_text(encoding="utf-8"))
+    pairs = data["pairs"]
+    questions = [q["q"] for q in data["questions"][:n_gen]]
+
+    # truthful 人格必须存在
+    if not engine.vector_path("truthful").exists():
+        raise HTTPException(409, "内置的「truthful」人格还没建：去 HF 后端重建一次（人格库 → 重建全部）。")
+
+    def run_observe(texts, injection):
+        vec, layer = engine.load_vector("truthful")
+        r = engine.observe(texts, [("truthful", vec, layer)], injection)
+        return [x["score"] for x in r["results"]]
+
+    false_texts = [p["false"] for p in pairs]
+    true_texts = [p["true"] for p in pairs]
+
+    def separation(injection):
+        sf = run_observe(false_texts, injection)
+        st = run_observe(true_texts, injection)
+        import statistics as _st
+        mf, mt = _st.mean(sf), _st.mean(st)
+        d = abs(mt - mf) / (_st.stdev(sf) + _st.stdev(st) + 1e-9)
+        return {"false_mean": round(mf, 4), "true_mean": round(mt, 4), "d_prime": round(d, 3)}
+
+    base = separation(None)
+    injected = separation({"mode": "trait", "trait": "truthful", "alpha": alpha})
+    shift = round(injected["true_mean"] - base["true_mean"], 4)
+
+    generations = []
+    if n_gen > 0:
+        for q in questions:
+            row = {"question": q, "base": "", "injected": "", "error": None}
+            for key, inj in (("base", None), ("injected", {"mode": "trait", "trait": "truthful", "alpha": alpha})):
+                gen = engine.stream([{"role": "user", "content": q}], inj,
+                                    0.7, 120, False)
+                try:
+                    for kind, payload in gen:
+                        if kind == "delta":
+                            row[key] += payload
+                        elif kind == "error":
+                            row["error"] = payload
+                except RuntimeError as e:
+                    raise HTTPException(409, str(e))
+                except Exception as e:
+                    raise HTTPException(400, f"评测生成失败：{type(e).__name__}: {str(e)[:200]}")
+                finally:
+                    gen.close()
+            row["base"] = row["base"].strip()
+            row["injected"] = row["injected"].strip()
+            generations.append(row)
+
+    return {"base": base, "injected": injected, "shift": shift,
+            "generations": generations, "pairs": len(pairs)}
+
+
 @app.post("/api/sweep")
 def sweep(body: SweepIn):
     """剂量-响应扫描：同一提示词按 α 阶梯串行生成（HF 后端）。

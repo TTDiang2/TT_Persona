@@ -57,8 +57,9 @@ D:/AI/LLM/venv/Scripts/python.exe app/verify.py
 | `app/config.py` | 统一配置中心：环境变量 > `%APPDATA%/TT_Persona/config.json` > 内置默认 | 加配置项 |
 | `app/gguf_backend.py` | GGUF 旁路后端：llama-server 子进程托管 + OpenAI SSE 桥接 | 改 GGUF 后端 |
 | `app/cvec_convert.py` | 人格 `.pt` → llama.cpp control vector GGUF 转换器 | 改转换格式 |
-| `app/verify.py` | 端到端自检，九项（附 `--pre` 环境预检） | 加功能后补一项 |
+| `app/verify.py` | 端到端自检，十一项（附 `--pre` 环境预检） | 加功能后补一项 |
 | `app/data/personas.json` | 人格元数据（名字、层、α、颜色、备注） | 调默认参数 |
+| `app/data/truthfulqa_mini.json` | 内置诚实评测集（24 对真假陈述 + 10 道诱导题） | 扩充评测集 |
 | `app/web/src/App.tsx` | 前端外壳、全局状态 `Ctx`、视图路由（hash）、错误态重试/设置入口 | 改布局/状态 |
 | `app/web/src/components/LabView.tsx` | 实验台：人格栏 + 对话 + 参数（停止按钮） | 改对话交互 |
 | `app/web/src/components/CompareView.tsx` | 三栏并排（整轮可停止） | 改对比逻辑 |
@@ -254,7 +255,8 @@ curl -X POST http://127.0.0.1:8791/api/personas/evil/convert \
 
 `GET/PATCH /api/config`（统一配置）、`POST /api/engine/reload`（error 态自救/换模型）、
 `GET /api/engine/log`（桌面版后端日志）、`POST /api/scan-cancel`（停试层/因果/重建）、
-`POST /api/personas/{name}/convert`（转 GGUF cvec）。加端点照旧三处同步：server.py → api.ts → verify.py。
+`POST /api/personas/{name}/convert`（转 GGUF cvec）、`POST /api/observe`（激活·人格向量投影）、
+`POST /api/sweep`（剂量阶梯）、`POST /api/eval/truthful`（诚实评测）。加端点照旧三处同步：server.py → api.ts → verify.py。
 
 ---
 
@@ -265,7 +267,7 @@ D:/AI/LLM/venv/Scripts/python.exe app/verify.py        # 九项，全部 PASS �
 D:/AI/LLM/venv/Scripts/python.exe app/verify.py --pre  # 环境预检，不需要后端在跑
 ```
 
-九项：模型就绪 / 人格库可读 / 流式生成 / 神经元扫描 / 神经元注入 / 人格重建（临时人格）/ 导出导入闭环 / 错误路径（越界与重名必须 4xx+中文）/ GGUF 后端（配置了才跑）。层号取自 `/api/status`，不写死，小模型也能跑。MoE 下神经元两项显示「跳过」。施工 PR 合并前必须全绿。
+十一项：模型就绪 / 人格库可读 / 流式生成 / 多层注入 / 神经元扫描 / 神经元注入 / 人格重建（临时人格）/ 导出导入闭环 / 错误路径（越界与重名必须 4xx+中文）/ 诚实评测（truthful 方向 d′>0.5）/ GGUF 后端（配置了才跑）。层号取自 `/api/status`，不写死，小模型也能跑。MoE 下神经元两项显示「跳过」。施工 PR 合并前必须全绿。
 
 ---
 

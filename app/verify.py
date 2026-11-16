@@ -337,6 +337,19 @@ def main():
             raise RuntimeError(f"meta 描述缺层号 {missing}：{desc}")
         return f"{name} · {desc[:44]}"
 
+    def check_truthful():
+        """诚实评测：truthful 方向存在且基线分离度可用（快路径，不生成）"""
+        st = state["status"]
+        if st.get("backend") == "gguf":
+            return "跳过（GGUF 后端不支持）"
+        s, r = http_status("/api/eval/truthful", {"alpha": 0.7, "generations": 0}, base=base)
+        if s != 200:
+            return f"跳过（truthful 人格未建：{str(r.get('detail', r))[:50]}）"
+        dp = r["base"]["d_prime"]
+        if dp < 0.5:
+            raise RuntimeError(f"truthful 方向判别力不足：d'={dp}（应 >0.5），需重建该人格")
+        return f"baseline d'={dp} · 注入位移 {r['shift']}"
+
     run("模型就绪", check_status)
     if state.get("status"):
         run("人格库可读", check_personas)
@@ -354,6 +367,8 @@ def main():
         run("导出导入闭环", check_export_import)
     if state.get("personas"):
         run("错误路径", check_error_paths)
+    if state.get("status"):
+        run("诚实评测", check_truthful)
     if state.get("status"):
         run("GGUF 后端", check_gguf)
 

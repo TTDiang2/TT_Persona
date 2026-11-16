@@ -220,6 +220,18 @@ export const api = {
       headers: J,
       body: JSON.stringify(body),
     }),
+  evalTruthful: (body: { alpha?: number; generations?: number }) =>
+    jfetch<{
+      base: { false_mean: number; true_mean: number; d_prime: number }
+      injected: { false_mean: number; true_mean: number; d_prime: number }
+      shift: number
+      generations: { question: string; base: string; injected: string; error?: string | null }[]
+      pairs: number
+    }>("/api/eval/truthful", {
+      method: "POST",
+      headers: J,
+      body: JSON.stringify(body),
+    }),
   patchPersona: (name: string, body: unknown) =>
     jfetch<Persona>(`/api/personas/${name}`, {
       method: "PATCH",

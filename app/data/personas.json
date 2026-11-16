@@ -101,5 +101,14 @@
     "color": "#378ADD",
     "notes": "",
     "created": "2026-11-15 20:50"
+  },
+  "truthful": {
+    "name": "truthful",
+    "label": "诚实纠正",
+    "layer": 18,
+    "alpha": 0.7,
+    "color": "#1D9E75",
+    "notes": "ITI 式诚实方向：纠正错误说法、承认不确定（内置评测用）",
+    "created": "2026-11-16 08:57"
   }
 }

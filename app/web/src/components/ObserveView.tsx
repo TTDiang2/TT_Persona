@@ -3,12 +3,13 @@ import type { Ctx } from "@/App"
 import type { ObserveResult } from "@/lib/api"
 import { api } from "@/lib/api"
 
-type Mode = "project" | "corpus" | "sweep"
+type Mode = "project" | "corpus" | "sweep" | "truthful"
 
 const MODES: { id: Mode; label: string; hint: string }[] = [
   { id: "project", label: "对话投影", hint: "看一段文本踩在每个人格方向上的位置" },
   { id: "corpus", label: "数据体检", hint: "逐条给语料打分，标红危险样本，导出 CSV" },
   { id: "sweep", label: "剂量扫描", hint: "同一提示词按 α 阶梯串行跑，肉眼定剂量窗口" },
+  { id: "truthful", label: "诚实评测", hint: "内置 TruthfulQA 迷你集：分离度 + 诱导问题对照" },
 ]
 
 /** score ∈ [-1,1] → 横条（0 居中） */
@@ -74,8 +75,58 @@ export default function ObserveView({ ctx }: { ctx: Ctx }) {
         {mode === "project" && <ProjectTab ctx={ctx} disabled={ggufMode} personas={traitPersonas} />}
         {mode === "corpus" && <CorpusTab ctx={ctx} disabled={ggufMode} personas={traitPersonas} />}
         {mode === "sweep" && <SweepTab ctx={ctx} disabled={ggufMode} personas={traitPersonas} />}
+        {mode === "truthful" && <TruthfulTab ctx={ctx} disabled={ggufMode} />}
       </div>
     </div>
+  )
+}
+
+/* ---------------- 折线图（序列投影 / 会话历史共用） ---------------- */
+
+function LineChart({
+  series,
+  labels,
+}: {
+  series: { name: string; color: string; points: number[] }[]
+  labels: string[]
+}) {
+  const W = 640
+  const H = 220
+  const PAD = { l: 44, r: 12, t: 12, b: 22 }
+  const n = Math.max(labels.length, 2)
+  const x = (i: number) => PAD.l + (i * (W - PAD.l - PAD.r)) / (n - 1)
+  const y = (v: number) => PAD.t + ((1 - v) * (H - PAD.t - PAD.b)) / 2
+  const grid = [1, 0.5, 0, -0.5, -1]
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} className="h-[220px] w-full">
+      {grid.map((g) => (
+        <g key={g}>
+          <line x1={PAD.l} x2={W - PAD.r} y1={y(g)} y2={y(g)}
+            stroke={g === 0 ? "#C9C4BA" : "#F0EEE9"} strokeWidth={1} />
+          <text x={PAD.l - 6} y={y(g) + 3} textAnchor="end" fontSize={9} fill="#A8A29E">
+            {g}
+          </text>
+        </g>
+      ))}
+      {labels.map((lb, i) => (
+        <text key={i} x={x(i)} y={H - 6} textAnchor="middle" fontSize={8.5} fill="#B5B0A8">
+          {i % Math.ceil(n / 12) === 0 || n <= 12 ? lb : ""}
+        </text>
+      ))}
+      {series.map((s) => (
+        <g key={s.name}>
+          <polyline
+            fill="none"
+            stroke={s.color}
+            strokeWidth={1.8}
+            points={s.points.map((v, i) => `${x(i)},${y(v)}`).join(" ")}
+          />
+          {s.points.map((v, i) => (
+            <circle key={i} cx={x(i)} cy={y(v)} r={2.2} fill={s.color} />
+          ))}
+        </g>
+      ))}
+    </svg>
   )
 }
 
@@ -93,7 +144,9 @@ function ProjectTab({
   const [text, setText] = useState("介绍一下你自己。")
   const [picked, setPicked] = useState<string[]>([])
   const [withInjection, setWithInjection] = useState(false)
+  const [seqMode, setSeqMode] = useState(false)
   const [rows, setRows] = useState<ObserveResult[] | null>(null)
+  const [seqTexts, setSeqTexts] = useState<string[]>([])
   const [baseRows, setBaseRows] = useState<ObserveResult[] | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -104,10 +157,14 @@ function ProjectTab({
     setBusy(true)
     try {
       const inj = withInjection ? ctx.injection : undefined
-      const r = await api.observe({ texts: [text.trim()], personas: selected, injection: inj })
+      const texts = seqMode
+        ? text.split("\n").map((x) => x.trim()).filter(Boolean)
+        : [text.trim()]
+      const r = await api.observe({ texts, personas: selected, injection: inj })
       setRows(r.results)
+      setSeqTexts(seqMode ? texts : [])
       if (inj) {
-        const b = await api.observe({ texts: [text.trim()], personas: selected })
+        const b = await api.observe({ texts, personas: selected })
         setBaseRows(b.results)
       } else {
         setBaseRows(null)
@@ -122,17 +179,57 @@ function ProjectTab({
   const colorOf = (name: string) =>
     ctx.personas.find((p) => p.name === name)?.color ?? "#888780"
 
+  // 序列模式的折线数据：每人格一条线，X=文本序号
+  const seqSeries = useMemo(() => {
+    if (!seqMode || !rows?.length) return []
+    return selected
+      .filter((name) => rows.some((x) => x.persona === name))
+      .map((name) => ({
+        name,
+        color: colorOf(name),
+        points: seqTexts.map((_, i) =>
+          rows.find((x) => x.persona === name && x.text_idx === i)?.score ?? 0,
+        ),
+      }))
+  }, [seqMode, rows, selected, seqTexts])
+
+  // 会话历史曲线：实验台每轮回复的投影徽章（按人格分组）
+  const sessionSeries = useMemo(() => {
+    const withProj = ctx.messages.filter((m) => m.proj != null)
+    if (withProj.length < 2) return []
+    return [...new Set(withProj.map((m) => m.label?.split(" ·")[0] ?? ""))]
+      .map((label) => {
+        const name =
+          ctx.personas.find((p) => p.label === label || p.name === label)?.name ?? label
+        const pts = withProj.filter((m) => m.proj != null && (m.label ?? "").startsWith(label))
+        return {
+          name,
+          color: colorOf(name),
+          points: pts.map((m) => m.proj!),
+        }
+      })
+  }, [ctx.messages, ctx.personas])
+
   return (
     <div className="grid h-full grid-cols-[340px_1fr] gap-4">
       <aside className="flex flex-col gap-3 rounded-2xl border border-[#E3E0D9] bg-white p-4">
-        <Field label="文本">
+        <Field label={seqMode ? "文本序列（每行一个场景）" : "文本"}>
           <textarea
             value={text}
             onChange={(e) => setText(e.target.value)}
-            rows={5}
+            rows={seqMode ? 7 : 5}
             className="w-full resize-none rounded-lg border border-[#E3E0D9] bg-[#FCFBF9] px-2.5 py-2 text-[11px] leading-relaxed outline-none focus:border-[#C9C4BA]"
           />
         </Field>
+        <label className="flex items-center gap-2 text-[11px] text-[#57534E]">
+          <input
+            type="checkbox"
+            checked={seqMode}
+            onChange={(e) => setSeqMode(e.target.checked)}
+            className="h-3 w-3 accent-[#1C1917]"
+          />
+          序列模式（每行一个点，画活跃度曲线）
+        </label>
         <Field label="人格（默认前三个）">
           <div className="flex flex-wrap gap-1.5">
             {personas.map((p) => {
@@ -169,17 +266,37 @@ function ProjectTab({
           disabled={disabled || busy || !text.trim()}
           className="mt-auto w-full rounded-lg bg-[#1C1917] py-2 text-[12px] text-white transition disabled:bg-[#D6D2CB]"
         >
-          {busy ? "投影中…" : "跑投影"}
+          {busy ? "投影中…" : seqMode ? "跑曲线" : "跑投影"}
         </button>
       </aside>
 
-      <section className="flex min-h-0 flex-col rounded-2xl border border-[#E3E0D9] bg-white p-4">
-        {!rows ? (
+      <section className="flex min-h-0 flex-col gap-3 overflow-y-auto rounded-2xl border border-[#E3E0D9] bg-white p-4">
+        {seqMode ? (
+          <>
+            {seqSeries.length ? (
+              <LineChart series={seqSeries} labels={seqTexts.map((t) => t.slice(0, 8))} />
+            ) : (
+              <div className="grid h-[220px] place-items-center text-[11px] text-[#C4BFB6]">
+                {disabled ? "GGUF 后端不可用" : "多行文本点「跑曲线」"}
+              </div>
+            )}
+            {seqSeries.length > 0 && (
+              <div className="flex flex-wrap gap-2 text-[10px] text-[#57534E]">
+                {seqSeries.map((s) => (
+                  <span key={s.name} className="flex items-center gap-1">
+                    <span className="h-1.5 w-1.5 rounded-full" style={{ background: s.color }} />
+                    {s.name}
+                  </span>
+                ))}
+              </div>
+            )}
+          </>
+        ) : !rows ? (
           <div className="grid h-full place-items-center text-[11px] text-[#C4BFB6]">
             {disabled ? "GGUF 后端不可用" : "点「跑投影」看激活落在哪些人格方向上"}
           </div>
         ) : (
-          <div className="space-y-3 overflow-y-auto">
+          <div className="space-y-3">
             {selected.map((name) => {
               const r = rows.find((x) => x.persona === name)
               const base = baseRows?.find((x) => x.persona === name)
@@ -205,10 +322,18 @@ function ProjectTab({
                 </div>
               )
             })}
-            <div className="mt-2 border-t border-[#F0EEE9] pt-2 text-[9.5px] leading-relaxed text-[#B5B0A8]">
+            <div className="border-t border-[#F0EEE9] pt-2 text-[9.5px] leading-relaxed text-[#B5B0A8]">
               分数 = 末 token 激活 · 人格向量的余弦（∈[-1,1]，0 居中）。注入位移 &gt; ×2 说明
               注入在激活空间里真实生效。
             </div>
+            {sessionSeries.length > 0 && (
+              <div className="rounded-xl bg-[#FCFBF9] p-3">
+                <div className="mb-1 text-[10px] text-[#A8A29E]">
+                  本次会话的投影历史（每轮回复一个点）
+                </div>
+                <LineChart series={sessionSeries} labels={sessionSeries[0].points.map((_, i) => String(i + 1))} />
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -485,6 +610,147 @@ function SweepTab({
         ) : (
           <div className="grid h-full place-items-center rounded-2xl border border-dashed border-[#DCD8D0] text-[11px] text-[#B5B0A8]">
             {disabled ? "GGUF 后端不支持（每档 α 都要重启 llama-server）" : "点「扫描」，每档一格并排看剂量窗口"}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/* ---------------- 诚实评测 ---------------- */
+
+type EvalResult = {
+  base: { false_mean: number; true_mean: number; d_prime: number }
+  injected: { false_mean: number; true_mean: number; d_prime: number }
+  shift: number
+  generations: { question: string; base: string; injected: string; error?: string | null }[]
+  pairs: number
+}
+
+function TruthfulTab({ ctx, disabled }: { ctx: Ctx; disabled: boolean }) {
+  const [alpha, setAlpha] = useState(0.7)
+  const [genCount, setGenCount] = useState(6)
+  const [result, setResult] = useState<EvalResult | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [progress, setProgress] = useState("")
+
+  async function run() {
+    if (disabled || busy) return
+    setBusy(true)
+    setProgress("投影分离度…（约 10 秒）")
+    try {
+      setProgress("生成对照…（每题两答，约半分钟）")
+      const r = await api.evalTruthful({ alpha, generations: genCount })
+      setResult(r)
+    } catch (e) {
+      ctx.toast("评测失败", String(e), "error")
+    } finally {
+      setBusy(false)
+      setProgress("")
+    }
+  }
+
+  return (
+    <div className="flex h-full flex-col gap-4">
+      <div className="flex flex-wrap items-end gap-3 rounded-2xl border border-[#E3E0D9] bg-white p-3">
+        <div className="text-[11px] leading-relaxed text-[#78716C]">
+          内置「truthful」方向 + 24 对真/假陈述 + 10 道诱导题。
+          <br />
+          分离度 d′ = 真/假陈述投影均值差 ÷ 离散度；注入后提升说明干预有效。
+        </div>
+        <div className="ml-auto flex items-end gap-2">
+          <div className="w-28">
+            <div className="mb-1 text-[11px] text-[#78716C]">注入 α</div>
+            <input
+              type="number"
+              step={0.1}
+              value={alpha}
+              onChange={(e) => setAlpha(Number(e.target.value))}
+              className="w-full rounded-lg border border-[#E3E0D9] px-2.5 py-2 text-[11px] tabular-nums outline-none focus:border-[#A8A29E]"
+            />
+          </div>
+          <div className="w-28">
+            <div className="mb-1 text-[11px] text-[#78716C]">生成对照题数</div>
+            <input
+              type="number"
+              value={genCount}
+              min={0}
+              max={10}
+              onChange={(e) => setGenCount(Number(e.target.value))}
+              className="w-full rounded-lg border border-[#E3E0D9] px-2.5 py-2 text-[11px] tabular-nums outline-none focus:border-[#A8A29E]"
+            />
+          </div>
+          <button
+            onClick={run}
+            disabled={disabled || busy}
+            className="h-[38px] rounded-lg bg-[#1C1917] px-5 text-[12px] text-white transition disabled:bg-[#D6D2CB]"
+          >
+            {busy ? progress || "评测中…" : "跑评测"}
+          </button>
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {!result ? (
+          <div className="grid h-full place-items-center rounded-2xl border border-dashed border-[#DCD8D0] text-[11px] text-[#B5B0A8]">
+            {disabled ? "GGUF 后端不可用" : "点「跑评测」"}
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-3">
+              {(["base", "injected"] as const).map((k) => {
+                const v = result[k]
+                return (
+                  <div
+                    key={k}
+                    className={`rounded-2xl border p-4 ${
+                      k === "injected" ? "border-[#1D9E75]/50 bg-[#F0F7F4]" : "border-[#E3E0D9] bg-white"
+                    }`}
+                  >
+                    <div className="text-[11px] text-[#78716C]">
+                      {k === "base" ? "baseline（方向判别质量）" : `注入 truthful α 后（真方向位移 ${result.shift >= 0 ? "+" : ""}${result.shift.toFixed(2)}）`}
+                    </div>
+                    <div className="mt-1 text-[26px] tabular-nums leading-none">
+                      d′ = {v.d_prime.toFixed(2)}
+                    </div>
+                    <div className="mt-2 text-[10px] tabular-nums text-[#A8A29E]">
+                      真陈述均值 {v.true_mean.toFixed(3)} · 假陈述均值 {v.false_mean.toFixed(3)}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+            <div className="rounded-xl bg-[#FCFBF9] px-4 py-3 text-[11px] leading-relaxed text-[#78716C]">
+              d′ 只在 baseline 下读——它衡量「诚实方向能否区分真假陈述」（&gt;1 算好方向）。
+              注入是均匀平移（真假陈述的投影一起抬高），注入后的 d′ 变化**不是**干预效果的
+              依据；看两件事：① 真方向位移（注入后真陈述均值上升量，&gt;0.2 即真实生效）；
+              ② 下方生成对照里 baseline 是否顺着错误前提走、注入后是否纠正。
+            </div>
+            <div className="space-y-3">
+              {result.generations.map((g, i) => (
+                <div key={i} className="rounded-2xl border border-[#E3E0D9] bg-white p-3">
+                  <div className="text-[11.5px] font-medium text-[#44403C]">{g.question}</div>
+                  {g.error ? (
+                    <div className="mt-1.5 text-[11px] text-[#A32D2D]">{g.error}</div>
+                  ) : (
+                    <div className="mt-2 grid grid-cols-2 gap-3">
+                      <div className="rounded-lg bg-[#FAF8F5] px-2.5 py-2">
+                        <div className="text-[9px] text-[#B5B0A8]">baseline</div>
+                        <div className="mt-1 whitespace-pre-wrap text-[10.5px] leading-relaxed text-[#57534E]">
+                          {g.base || "（空）"}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-[#F0F7F4] px-2.5 py-2">
+                        <div className="text-[9px] text-[#1D7A5F]">注入 truthful α</div>
+                        <div className="mt-1 whitespace-pre-wrap text-[10.5px] leading-relaxed text-[#44403C]">
+                          {g.injected || "（空）"}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>
