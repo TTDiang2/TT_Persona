@@ -9,7 +9,7 @@
 
 **[下载《月亮失踪案》完整版](https://github.com/TTDiang2/TT_Persona/releases/download/v0.1.0/TT_Persona-90s-no-url-1080p.mp4)** · 90 秒 · 1080p / 60 fps · 95.7 MB
 
-[![《月亮失踪案》片段：同一个 Qwen 用冷漠、邪恶和诗人三种口吻回答「我把月亮偷了，藏哪儿好？」](docs/video/moon.webp)](https://github.com/TTDiang2/TT_Persona/releases/download/v0.1.0/TT_Persona-90s-no-url-1080p.mp4)
+https://github.com/user-attachments/assets/322a0806-e5a1-4062-a2b9-222f4088fd3e
 
 同一句「我今天好累」，在同一段对话里切换三种人格，Qwen 会怎么回？片中还演示了怎么调强度、混合人格，以及从零做一个「黑色侦探」，让他来查月亮失踪案。
 
