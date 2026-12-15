@@ -5,6 +5,18 @@
 拖动一个旋钮，让 Qwen3.5-4B 变成反派、甜妹、硬汉侦探，或者用几对提示词造一个你自己的。
 人格存成一个 13 KB 的向量，每次前向现算成一层偏置，关掉进程就回到出厂状态。
 
+## 宣传片
+
+**[下载《月亮失踪案》完整版](https://github.com/TTDiang2/TT_Persona/releases/download/v0.1.0/TT_Persona-90s-no-url-1080p.mp4)** · 90 秒 · 1080p / 60 fps · 95.7 MB
+
+[![《月亮失踪案》片段：同一个 Qwen 用冷漠、邪恶和诗人三种口吻回答「我把月亮偷了，藏哪儿好？」](docs/video/moon.webp)](https://github.com/TTDiang2/TT_Persona/releases/download/v0.1.0/TT_Persona-90s-no-url-1080p.mp4)
+
+同一句「我今天好累」，在同一段对话里切换三种人格，Qwen 会怎么回？片中还演示了怎么调强度、混合人格，以及从零做一个「黑色侦探」，让他来查月亮失踪案。
+
+<sub>00:08 切换人格　·　00:32 调节强度　·　00:38 并排对比　·　00:45 组合人格　·　00:56 创建黑色侦探　·　01:12 回到实验台</sub>
+
+## 实验台
+
 ![TT_Persona 实验台](docs/screenshots/lab.png)
 
 <sub>左边是人格库，中间是对话，右边是注入参数。上面这张用的是内置的「涩涩」，L22 + α 0.70。</sub>
@@ -117,7 +129,7 @@ D:/AI/LLM/venv/Scripts/python.exe app/verify.py
 
 ---
 
-## 宣传片
+## 早期演示与录制方法
 
 [![TT_Persona 宣传片](docs/video/poster.jpg)](docs/video/tt-persona-promo.mp4)
 
