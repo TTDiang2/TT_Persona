@@ -1,6 +1,7 @@
 import type { Ctx, LocateMode } from "@/App"
 import TraitBuilder from "@/components/TraitBuilder"
 import NeuronScanner from "@/components/NeuronScanner"
+import { t, useLang } from "@/lib/i18n"
 
 const MODES: { id: LocateMode; label: string; hint: string }[] = [
   {
@@ -16,13 +17,15 @@ const MODES: { id: LocateMode; label: string; hint: string }[] = [
 ]
 
 export default function LocateView({ ctx }: { ctx: Ctx }) {
-  const cur = MODES.find((m) => m.id === ctx.locateMode) ?? MODES[0]
+  useLang()
+  const modes = MODES.map((m) => ({ ...m, label: t(m.label), hint: t(m.hint) }))
+  const cur = modes.find((m) => m.id === ctx.locateMode) ?? modes[0]
 
   return (
     <div className="flex h-full flex-col gap-3">
       <div className="flex items-center gap-3">
         <div className="inline-flex rounded-lg bg-[#F0EEE9] p-1">
-          {MODES.map((m) => (
+          {modes.map((m) => (
             <button
               key={m.id}
               onClick={() => ctx.setLocateMode(m.id)}

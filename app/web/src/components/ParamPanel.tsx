@@ -2,6 +2,7 @@ import { SpringSelect } from "@/components/ui/spring-select"
 import { TorqueDial } from "@/components/ui/torque-dial"
 import type { Ctx } from "@/App"
 import { parseLayers } from "@/lib/api"
+import { t } from "@/lib/i18n"
 
 export default function ParamPanel({ ctx }: { ctx: Ctx }) {
   const neuronOk = ctx.status?.supports_neuron !== false
@@ -10,9 +11,9 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
   return (
     <aside className="flex w-[264px] shrink-0 flex-col gap-4 overflow-y-auto rounded-2xl border border-[#E3E0D9] bg-white p-4">
       <div className="flex items-center justify-between">
-        <span className="text-[13px] font-medium">注入参数</span>
+        <span className="text-[13px] font-medium">{t("注入参数")}</span>
         <span className="text-[11px] text-[#A8A29E]">
-          {ctx.mode === "trait" ? "方向" : `神经元 ${ctx.specs.length}`}
+          {ctx.mode === "trait" ? t("方向") : t("{n} 个神经元", { n: ctx.specs.length })}
         </span>
       </div>
 
@@ -30,21 +31,21 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
                   : "text-[#78716C] hover:text-[#44403C]"
             }`}
           >
-            {m === "trait" ? "方向" : m === "mix" ? "组合" : "神经元"}
+            {m === "trait" ? t("方向") : m === "mix" ? t("组合") : t("神经元")}
           </button>
         ))}
       </div>
 
       {!neuronOk && (
         <div className="rounded-xl bg-[#F7F5F1] p-3 text-[10.5px] leading-relaxed text-[#78716C]">
-          {ctx.status?.neuron_hint || "当前模型支持人格方向模式"}
+          {ctx.status?.neuron_hint || t("当前模型支持人格方向模式")}
         </div>
       )}
 
       {ctx.mode === "trait" ? (
         <>
           <div>
-            <div className="mb-1.5 text-[11px] text-[#78716C]">人格</div>
+            <div className="mb-1.5 text-[11px] text-[#78716C]">{t("人格")}</div>
             <SpringSelect
               options={ctx.personas.map((p) => ({
                 value: p.name,
@@ -53,42 +54,38 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
               }))}
               value={ctx.active?.name ?? ""}
               onChange={(v) => ctx.setActiveName(v)}
-              placeholder="选择人格"
+              placeholder={t("选择人格")}
             />
           </div>
 
           <div>
             <div className="mb-1.5 flex items-center justify-between text-[11px]">
-              <span className="text-[#78716C]">注入层</span>
+              <span className="text-[#78716C]">{t("注入层")}</span>
               <div className="flex gap-1">
                 <button
                   onClick={() => ctx.setLayerSpec(String(ctx.active?.layer ?? 18))}
                   className="rounded px-1.5 py-0.5 text-[9.5px] text-[#A8A29E] hover:bg-[#F5F3EF] hover:text-[#57534E]"
-                >
-                  采集层
-                </button>
+                >{t("采集层")}</button>
                 <button
                   onClick={() => ctx.setLayerSpec("14-24")}
                   className="rounded px-1.5 py-0.5 text-[9.5px] text-[#A8A29E] hover:bg-[#F5F3EF] hover:text-[#57534E]"
-                >
-                  中段多层
-                </button>
+                >{t("中段多层")}</button>
               </div>
             </div>
             <input
               value={ctx.layerSpec}
               onChange={(e) => ctx.setLayerSpec(e.target.value)}
-              placeholder="18 或 16-24,30"
+              placeholder={t("18 或 16-24,30")}
               className={`w-full rounded-lg border px-2.5 py-1.5 text-[11px] tabular-nums outline-none focus:border-[#A8A29E] ${
                 parsedLayers.length ? "border-[#E3E0D9]" : "border-[#E24B4A]"
               }`}
             />
             <div className="mt-1 flex items-center justify-between text-[9px] text-[#B5B0A8]">
-              <span>逗号分隔，支持 16-24 区间写法</span>
+              <span>{t("逗号分隔，支持 16-24 区间写法")}</span>
               <span>
                 {parsedLayers.length
-                  ? `${parsedLayers.length} 层`
-                  : "层号无效"}
+                  ? t("{n} 层", { n: parsedLayers.length })
+                  : t("层号无效")}
               </span>
             </div>
           </div>
@@ -100,34 +97,31 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
               max={2}
               step={0.05}
               onChange={(v) => ctx.setAlpha(v)}
-              label="强度 α"
+              label={t("强度 α")}
               size={104}
             />
           </div>
 
           {parsedLayers.length > 1 && (
-            <div className="rounded-xl bg-[#FCF3E4] px-3 py-2.5 text-[10.5px] leading-relaxed text-[#B26A00]">
-              多层注入：α 是<b>每层</b>剂量，总推力 ≈ α × 层数。5 层时建议 0.15–0.2 起步，
-              用「对比」页或「观测」页实测找窗口。
-            </div>
+            <div className="rounded-xl bg-[#FCF3E4] px-3 py-2.5 text-[10.5px] leading-relaxed text-[#B26A00]">{t("多层注入：α 是每层剂量，总推力 ≈ α × 层数。5 层时建议 0.15–0.2 起步，用「对比」页或「观测」页实测找窗口。")}</div>
           )}
 
           <div className="rounded-xl bg-[#F7F5F1] p-3">
             <div className="text-[10px] text-[#A8A29E]">
-              {ctx.status?.backend === "gguf" ? "GGUF 剂量规律" : "实测规律"}
+              {ctx.status?.backend === "gguf" ? t("GGUF 剂量规律") : t("实测规律")}
             </div>
             {ctx.status?.backend === "gguf" ? (
               <div className="mt-1.5 space-y-1 text-[10.5px] leading-relaxed text-[#78716C]">
-                <div>· α 直接映射 llama.cpp 的 control-vector strength</div>
-                <div>· 量化模型从 0.6 起步，1.2 以上崩坏趋势需重测</div>
-                <div>· 多层/区间只支持连续区间（llama.cpp 限制）</div>
-                <div>· 换人格、层或改 α 会重启 llama-server（几秒到半分钟）</div>
+                <div>{t("· α 直接映射 llama.cpp 的 control-vector strength")}</div>
+                <div>{t("· 量化模型从 0.6 起步，1.2 以上崩坏趋势需重测")}</div>
+                <div>{t("· 多层/区间只支持连续区间（llama.cpp 限制）")}</div>
+                <div>{t("· 换人格、层或改 α 会重启 llama-server（几秒到半分钟）")}</div>
               </div>
             ) : (
               <div className="mt-1.5 space-y-1 text-[10.5px] leading-relaxed text-[#78716C]">
-                <div>· α &lt; 0.6 基本看不出变化</div>
-                <div>· 0.6 – 0.9 人格清晰且连贯</div>
-                <div>· α &gt; 1.0 开始复读、能力下降</div>
+                <div>{t("· α < 0.6 基本看不出变化")}</div>
+                <div>{t("· 0.6 – 0.9 人格清晰且连贯")}</div>
+                <div>{t("· α > 1.0 开始复读、能力下降")}</div>
               </div>
             )}
           </div>
@@ -137,9 +131,7 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
       ) : (
         <div className="flex flex-col gap-2">
           {ctx.specs.length === 0 && (
-            <div className="rounded-lg border border-dashed border-[#E3E0D9] p-3 text-[11px] leading-relaxed text-[#A8A29E]">
-              从「定位」扫一个，或者在下面手动加。
-            </div>
+            <div className="rounded-lg border border-dashed border-[#E3E0D9] p-3 text-[11px] leading-relaxed text-[#A8A29E]">{t("从「定位」扫一个，或者在下面手动加。")}</div>
           )}
           {ctx.specs.map((s) => (
             <div
@@ -150,7 +142,7 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
                 <div className="text-[12px] tabular-nums">
                   L{s.layer} · N{s.neuron}
                 </div>
-                <div className="text-[10px] text-[#A8A29E]">{s.op === "zero" ? "置零" : "加法偏移"}</div>
+                <div className="text-[10px] text-[#A8A29E]">{s.op === "zero" ? t("置零") : t("加法偏移")}</div>
               </div>
               <input
                 type="number"
@@ -172,9 +164,7 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
                   ctx.setSpecs(ctx.specs.filter((x) => !(x.layer === s.layer && x.neuron === s.neuron)))
                 }
                 className="text-[11px] text-[#A8A29E] hover:text-[#A32D2D]"
-              >
-                删
-              </button>
+              >{t("删")}</button>
             </div>
           ))}
           <ManualAdd ctx={ctx} />
@@ -183,7 +173,7 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
 
       <div className="mt-auto flex flex-col gap-3 border-t border-[#EFEDE8] pt-3">
         <Slider
-          label="温度"
+          label={t("温度")}
           value={ctx.temperature}
           min={0}
           max={1.5}
@@ -191,7 +181,7 @@ export default function ParamPanel({ ctx }: { ctx: Ctx }) {
           onChange={ctx.setTemperature}
         />
         <Slider
-          label="最大长度"
+          label={t("最大长度")}
           value={ctx.maxTokens}
           min={40}
           max={600}
@@ -221,7 +211,7 @@ function ManualAdd({ ctx }: { ctx: Ctx }) {
     >
       <input
         name="layer"
-        placeholder="层"
+        placeholder={t("层")}
         defaultValue={ctx.layerSpec.split(/[,，\-\s~]/)[0] || ""}
         min={0}
         max={totalLayers - 1}
@@ -229,12 +219,10 @@ function ManualAdd({ ctx }: { ctx: Ctx }) {
       />
       <input
         name="neuron"
-        placeholder="编号"
+        placeholder={t("编号")}
         className="min-w-0 flex-1 rounded-md border border-[#E3E0D9] px-1.5 py-1 text-[11px] outline-none focus:border-[#A8A29E]"
       />
-      <button className="rounded-md border border-[#E3E0D9] px-2 py-1 text-[11px] text-[#57534E] hover:border-[#A8A29E]">
-        加
-      </button>
+      <button className="rounded-md border border-[#E3E0D9] px-2 py-1 text-[11px] text-[#57534E] hover:border-[#A8A29E]">{t("加")}</button>
     </form>
   )
 }
@@ -289,9 +277,7 @@ function MixPanel({ ctx }: { ctx: Ctx }) {
 
   return (
     <>
-      <div className="text-[11px] leading-relaxed text-[#78716C]">
-        勾选两个以上，各自注入自己的层
-      </div>
+      <div className="text-[11px] leading-relaxed text-[#78716C]">{t("勾选两个以上，各自注入自己的层")}</div>
 
       <div className="flex flex-col gap-1">
         {ctx.personas.map((p) => {
@@ -332,14 +318,12 @@ function MixPanel({ ctx }: { ctx: Ctx }) {
           max={1.5}
           step={0.05}
           onChange={(v) => ctx.setAlpha(v)}
-          label="总强度 α"
+          label={t("总强度 α")}
           size={96}
         />
       </div>
 
-      <div className="rounded-xl bg-[#F7F5F1] p-3 text-[10.5px] leading-relaxed text-[#78716C]">
-        权重决定各占多少，α 是整体剂量。两种风格打架时，把 α 压到 0.5 左右。
-      </div>
+      <div className="rounded-xl bg-[#F7F5F1] p-3 text-[10.5px] leading-relaxed text-[#78716C]">{t("权重决定各占多少，α 是整体剂量。两种风格打架时，把 α 压到 0.5 左右。")}</div>
     </>
   )
 }

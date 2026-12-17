@@ -12,6 +12,7 @@ import LocateView from "@/components/LocateView"
 import ObserveView from "@/components/ObserveView"
 import type { Injection, Msg, NeuronSpec, Persona, Status } from "@/lib/api"
 import { api, IS_TAURI, parseLayers } from "@/lib/api"
+import { setLang, t, useLang } from "@/lib/i18n"
 
 export type Ctx = {
   status: Status | null
@@ -50,13 +51,14 @@ export type LocateMode = "trait" | "neuron"
 
 export type View = "lab" | "compare" | "observe" | "locate" | "library"
 
-const NAV = [
-  { id: "lab", label: "实验台" },
-  { id: "compare", label: "对比" },
-  { id: "observe", label: "观测" },
-  { id: "locate", label: "定位" },
-  { id: "library", label: "人格库" },
-]
+const NAV_IDS: View[] = ["lab", "compare", "observe", "locate", "library"]
+const NAV_LABELS: Record<View, string> = {
+  lab: "实验台",
+  compare: "对比",
+  observe: "观测",
+  locate: "定位",
+  library: "人格库",
+}
 
 const readHash = (): View => {
   const h = window.location.hash.replace("#", "")
@@ -66,6 +68,9 @@ const readHash = (): View => {
 }
 
 export default function App() {
+  const lang = useLang()
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const NAV = useMemo(() => NAV_IDS.map((id) => ({ id, label: t(NAV_LABELS[id]) })), [lang])
   const [view, setView] = useState<View>(readHash)
   const [status, setStatus] = useState<Status | null>(null)
   const [personas, setPersonas] = useState<Persona[]>([])
@@ -129,7 +134,7 @@ export default function App() {
     try {
       await api.reloadEngine()
     } catch (e) {
-      showToast("无法重载", String(e), "error")
+      showToast(t("无法重载"), String(e), "error")
     } finally {
       setReloading(false)
     }
@@ -273,7 +278,7 @@ export default function App() {
           <div className="leading-tight">
             {!IS_TAURI && <div className="text-[14px] font-medium">TT_Persona</div>}
             <div className="text-[11px] text-[#8A8781]">
-              {status ? `${status.model} · ${status.layers} 层` : "正在连接后端…"}
+              {status ? `${status.model} · ${t("{n} 层", { n: status.layers })}` : t("正在连接后端…")}
             </div>
           </div>
         </div>
@@ -294,7 +299,7 @@ export default function App() {
               status?.vram_used != null ? `${status.vram_used} / ${status.vram_total} GB` : "—"
             }
           />
-          <Chip label="速度" value={status?.tok_per_s ? `${status.tok_per_s} tok/s` : "—"} />
+          <Chip label={t("速度")} value={status?.tok_per_s ? `${status.tok_per_s} tok/s` : "—"} />
           <div className="flex items-center gap-1.5 rounded-full border border-[#E3E0D9] bg-white px-3 py-1.5">
             <span
               className="h-1.5 w-1.5 rounded-full"
@@ -309,16 +314,17 @@ export default function App() {
             <span className="text-[11px] text-[#57534E]">
               {ready
                 ? status?.busy
-                  ? `占线中${status.task ? ` · ${status.task}` : ""}`
-                  : "就绪"
+                  ? `${t("占线中")}${status.task ? ` · ${status.task}` : ""}`
+                  : t("就绪")
                 : status?.state === "error"
-                  ? "出错"
-                  : "加载中"}
+                  ? t("出错")
+                  : t("加载中")}
             </span>
           </div>
+          <LangToggle />
           <button
             onClick={() => setSettingsOpen(true)}
-            title="设置（模型路径 / 端口 / 后端）"
+            title={t("设置（模型路径 / 端口 / 后端）")}
             className="grid h-7 w-7 place-items-center rounded-full border border-[#E3E0D9] bg-white text-[12px] text-[#57534E] transition hover:border-[#A8A29E] hover:text-[#1C1917]"
           >
             ⚙
@@ -332,17 +338,15 @@ export default function App() {
             <div className="flex flex-col items-center gap-4">
               <ThinkingOrb state="working" size={64} />
               <div className="text-center">
-                <div className="text-[13px] font-medium">正在加载模型</div>
-                <div className="mt-1 text-[11px] text-[#8A8781]">
-                  首次启动需要十几秒，权重会常驻显存
-                </div>
+                <div className="text-[13px] font-medium">{t("正在加载模型")}</div>
+                <div className="mt-1 text-[11px] text-[#8A8781]">{t("首次启动需要十几秒，权重会常驻显存")}</div>
               </div>
             </div>
           </div>
         ) : status?.state === "error" ? (
           <div className="grid h-full place-items-center rounded-2xl border border-[#E3E0D9] bg-white">
             <div className="max-w-lg text-center">
-              <div className="text-[13px] font-medium text-[#A32D2D]">模型加载失败</div>
+              <div className="text-[13px] font-medium text-[#A32D2D]">{t("模型加载失败")}</div>
               <div className="mt-2 whitespace-pre-wrap text-[12px] leading-relaxed text-[#57534E]">
                 {status.error}
               </div>
@@ -352,14 +356,12 @@ export default function App() {
                   disabled={reloading}
                   className="rounded-lg bg-[#1C1917] px-4 py-2 text-[12px] text-white transition disabled:bg-[#D6D2CB]"
                 >
-                  {reloading ? "重载中…" : "重试加载"}
+                  {reloading ? t("重载中…") : t("重试加载")}
                 </button>
                 <button
                   onClick={() => setSettingsOpen(true)}
                   className="rounded-lg border border-[#E3E0D9] bg-white px-4 py-2 text-[12px] text-[#57534E] hover:border-[#C9C4BA]"
-                >
-                  检查设置 / 查看日志
-                </button>
+                >{t("检查设置 / 查看日志")}</button>
               </div>
             </div>
           </div>
@@ -402,5 +404,19 @@ function Chip({ label, value }: { label: string; value: string }) {
       <span className="text-[11px] text-[#A8A29E]">{label}</span>
       <span className="text-[11px] tabular-nums text-[#44403C]">{value}</span>
     </div>
+  )
+}
+
+function LangToggle() {
+  const lang = useLang()
+  const next = lang === "zh" ? "en" : "zh"
+  return (
+    <button
+      onClick={() => setLang(next)}
+      title={lang === "zh" ? "Switch to English" : "切换到中文"}
+      className="rounded-full border border-[#E3E0D9] bg-white px-2.5 py-1.5 text-[11px] text-[#57534E] transition hover:border-[#A8A29E] hover:text-[#1C1917]"
+    >
+      {lang === "zh" ? "EN" : "中文"}
+    </button>
   )
 }

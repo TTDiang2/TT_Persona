@@ -8,6 +8,7 @@ import ParamPanel from "@/components/ParamPanel"
 import type { Ctx } from "@/App"
 import type { Msg } from "@/lib/api"
 import { api, clean, describeLayers, parseLayers, streamChat } from "@/lib/api"
+import { t } from "@/lib/i18n"
 
 export default function LabView({ ctx }: { ctx: Ctx }) {
   const [input, setInput] = useState("")
@@ -96,7 +97,7 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
       if ((e as Error)?.name === "AbortError") {
         markLast({ stopped: true }, myIdx)
       } else {
-        ctx.toast("生成失败", String(e), "error")
+        ctx.toast(t("生成失败"), String(e), "error")
       }
     } finally {
       abortRef.current = null
@@ -111,25 +112,23 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
       <section className="flex min-w-0 flex-1 flex-col rounded-2xl border border-[#E3E0D9] bg-white">
         <div className="flex items-center justify-between border-b border-[#F0EEE9] px-5 py-3">
           <div className="flex items-center gap-2">
-            <span className="text-[13px] font-medium">对话</span>
+            <span className="text-[13px] font-medium">{t("对话")}</span>
             <span className="rounded-full bg-[#F5F3EF] px-2 py-0.5 text-[10px] text-[#78716C]">
               {ctx.mode === "trait"
                 ? `${ctx.active?.label ?? "baseline"} · ${describeLayers(parseLayers(ctx.layerSpec, ctx.status?.layers ?? 32)) || `L${ctx.active?.layer ?? "?"}`} · α ${ctx.alpha.toFixed(2)}`
                 : ctx.mode === "mix"
                   ? ctx.mixItems.length
-                    ? `组合 ×${ctx.mixItems.length} · α ${ctx.alpha.toFixed(2)}`
+                    ? `${t("组合 ×{n}", { n: ctx.mixItems.length })} · α ${ctx.alpha.toFixed(2)}`
                     : "baseline"
                   : ctx.specs.length
-                    ? `${ctx.specs.length} 个神经元`
+                    ? t("{n} 个神经元", { n: ctx.specs.length })
                     : "baseline"}
             </span>
           </div>
           <button
             onClick={() => ctx.setMessages([])}
             className="text-[11px] text-[#A8A29E] transition hover:text-[#A32D2D]"
-          >
-            清空会话
-          </button>
+          >{t("清空会话")}</button>
         </div>
 
         <div ref={scroller} className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-5">
@@ -140,7 +139,7 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
           {busy && ctx.messages[ctx.messages.length - 1]?.content === "" && (
             <div className="flex items-center gap-2 text-[11px] text-[#A8A29E]">
               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#1D9E75]" />
-              {ctx.messages[ctx.messages.length - 1]?.note || "生成中"}
+              {ctx.messages[ctx.messages.length - 1]?.note || t("生成中")}
             </div>
           )}
         </div>
@@ -157,7 +156,7 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
                 }
               }}
               rows={2}
-              placeholder="问点什么…（Enter 发送，Shift+Enter 换行）"
+              placeholder={t("问点什么…（Enter 发送，Shift+Enter 换行）")}
               className="max-h-40 min-h-[44px] flex-1 resize-none bg-transparent px-2 py-1 text-[13px] leading-relaxed outline-none placeholder:text-[#B5B0A8]"
             />
             <button
@@ -167,7 +166,7 @@ export default function LabView({ ctx }: { ctx: Ctx }) {
                 busy ? "bg-[#E24B4A] hover:bg-[#C43D3C]" : "bg-[#1C1917] disabled:bg-[#D6D2CB]"
               }`}
             >
-              {busy ? "停止" : "发送"}
+              {busy ? t("停止") : t("发送")}
             </button>
           </div>
         </div>
@@ -193,8 +192,8 @@ function Bubble({ msg, color }: { msg: Msg; color: string }) {
   const timing = [
     msg.seconds != null ? `${msg.seconds}s` : null,
     msg.tps ? `${msg.tps} tok/s` : null,
-    msg.proj != null ? `投影 ${msg.proj.toFixed(2)}` : null,
-    msg.stopped ? "已停止" : null,
+    msg.proj != null ? `${t("投影")} ${msg.proj.toFixed(2)}` : null,
+    msg.stopped ? t("已停止") : null,
   ]
     .filter(Boolean)
     .join(" · ")
@@ -219,12 +218,8 @@ function Bubble({ msg, color }: { msg: Msg; color: string }) {
 function Empty() {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
-      <div className="text-[13px] text-[#78716C]">选一个人格，然后随便问点什么</div>
-      <div className="text-[11px] leading-relaxed text-[#B5B0A8]">
-        右边可以调注入层和强度 α
-        <br />
-        想看剂量边界就用「对比」视图
-      </div>
+      <div className="text-[13px] text-[#78716C]">{t("选一个人格，然后随便问点什么")}</div>
+      <div className="text-[11px] leading-relaxed text-[#B5B0A8]">{t("右边可以调注入层和强度 α")}<br />{t("想看剂量边界就用「对比」视图")}</div>
     </div>
   )
 }
@@ -233,7 +228,7 @@ function PersonaRail({ ctx }: { ctx: Ctx }) {
   return (
     <aside className="flex w-[188px] shrink-0 flex-col rounded-2xl border border-[#E3E0D9] bg-white">
       <div className="flex items-center justify-between border-b border-[#F0EEE9] px-4 py-3">
-        <span className="text-[13px] font-medium">人格库</span>
+        <span className="text-[13px] font-medium">{t("人格库")}</span>
         <span className="text-[10px] tabular-nums text-[#B5B0A8]">{ctx.personas.length}</span>
       </div>
       <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
@@ -259,23 +254,19 @@ function PersonaRail({ ctx }: { ctx: Ctx }) {
                 </span>
               </div>
               <div className="mt-0.5 pl-3.5 text-[10px] text-[#B5B0A8]">
-                {p.kind === "neuron" ? `神经元 ×${p.specs?.length ?? 0}` : `${p.name} · L${p.layer}`}
+                {p.kind === "neuron" ? t("神经元 ×{n}", { n: p.specs?.length ?? 0 }) : `${p.name} · L${p.layer}`}
               </div>
             </button>
           )
         })}
         {ctx.personas.length === 0 && (
-          <div className="p-3 text-[11px] leading-relaxed text-[#B5B0A8]">
-            去「人格库」新建一个人格，这里就会列出来。
-          </div>
+          <div className="p-3 text-[11px] leading-relaxed text-[#B5B0A8]">{t("去「人格库」新建一个人格，这里就会列出来。")}</div>
         )}
       </div>
       <button
         onClick={() => ctx.goto("library")}
         className="border-t border-[#F0EEE9] px-4 py-3 text-left text-[11px] text-[#78716C] transition hover:text-[#1C1917]"
-      >
-        + 新建人格
-      </button>
+      >{t("+ 新建人格")}</button>
     </aside>
   )
 }

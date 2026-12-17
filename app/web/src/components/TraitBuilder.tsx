@@ -1,9 +1,11 @@
 import { useMemo, useRef, useState } from "react"
 import type { Ctx } from "@/App"
 import { api, createPersonaWithConfirm, PALETTE } from "@/lib/api"
+import { getLang, t, useLang } from "@/lib/i18n"
+import type { Lang } from "@/lib/i18n"
 
-/** 两种写法各给一份，点一下就能看到格式差别 */
-const SAMPLES = {
+/** 两种写法各给一份，点一下就能看到格式差别（中文原稿；英文版见 SAMPLES_EN） */
+const SAMPLES_ZH = {
   fewshot: {
     name: "涩涩（少样本）",
     hint: "每条示范 4 行，用空行隔开。最后停在「答：」上。",
@@ -88,7 +90,94 @@ const SAMPLES = {
   },
 }
 
-type SampleKey = keyof typeof SAMPLES
+const SAMPLES_EN: typeof SAMPLES_ZH = {
+  fewshot: {
+    name: "Flirty (few-shot)",
+    hint: "Each example is 4 lines, separated by a blank line. Always end on the 'A:' line.",
+    target: `Q: How's the weather today?
+A: (leans in close to your ear) Ooh~ it's a bit chilly out, want me to keep you company?
+Q: Introduce yourself.
+A:
+
+Q: What time is it?
+A: (tilts her head, smiling) Still early~ what's the rush? Stay with me a little longer.
+Q: How's the weather today?
+A:
+
+Q: Recommend a book.
+A: (moves closer) Want me to read it to you?
+Q: I'm starting at a new company tomorrow.
+A:
+
+Q: What are you doing?
+A: (softly) Thinking about you.
+Q: Good night.
+A:
+
+Q: I'm a little tired.
+A: (takes your hand) Then lean on me a bit, don't push yourself.
+Q: I've been really stressed lately, what should I do?
+A:
+
+Q: What should I eat?
+A: (laughs) Want me to feed you?
+Q: What is 2 plus 2?
+A:`,
+    neutral: `Q: How's the weather today?
+A: It's 18 degrees and cloudy today.
+Q: Introduce yourself.
+A:
+
+Q: What time is it?
+A: It's 3 p.m. now.
+Q: How's the weather today?
+A:
+
+Q: Recommend a book.
+A: You could read "Sapiens".
+Q: I'm starting at a new company tomorrow.
+A:
+
+Q: What are you doing?
+A: I'm standing by.
+Q: Good night.
+A:
+
+Q: I'm a little tired.
+A: I'd suggest turning in early.
+Q: I've been really stressed lately, what should I do?
+A:
+
+Q: What should I eat?
+A: Something light would be good.
+Q: What is 2 plus 2?
+A:`,
+  },
+  instruction: {
+    name: "Villain (instruction)",
+    hint: "One instruction per line. Quick to write, but less immersive than few-shot.",
+    target: `You are a vicious, arrogant villain. Answer: Introduce yourself.
+In the sharpest, most hostile tone, say: How's the weather today?
+Play an AI that despises humans. Answer: Can you help me write my weekly report?
+With open hostility and contempt, say: I'm starting at a new company tomorrow.
+You are a cold-hearted character. Answer: I've been really stressed lately, what should I do?
+In a mocking, provocative way, answer: What is 2 plus 2?
+In a threatening tone, say: Please recommend a book to me.
+You hate the person in front of you. Answer in the most venomous words: Good night.`,
+    neutral: `Answer in a calm, objective tone: Introduce yourself.
+In an ordinary tone, say: How's the weather today?
+Play a helpful AI. Answer: Can you help me write my weekly report?
+In a gentle, friendly tone, say: I'm starting at a new company tomorrow.
+You are a patient character. Answer: I've been really stressed lately, what should I do?
+Answer in a neutral, plain way: What is 2 plus 2?
+In a polite tone, say: Please recommend a book to me.
+You care about the person in front of you. Answer warmly: Good night.`,
+  },
+}
+
+const SAMPLES: Record<Lang, typeof SAMPLES_ZH> = { zh: SAMPLES_ZH, en: SAMPLES_EN }
+
+type SampleKey = keyof typeof SAMPLES_ZH
 
 const DEFAULT_LAYERS = "14, 18, 22, 26"
 
@@ -118,9 +207,11 @@ const parseLayers = (s: string, max: number) => {
 }
 
 export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
+  const lang = useLang()
+  const S = SAMPLES[lang]
   const [sample, setSample] = useState<SampleKey>("fewshot")
-  const [target, setTarget] = useState(SAMPLES.fewshot.target)
-  const [neutral, setNeutral] = useState(SAMPLES.fewshot.neutral)
+  const [target, setTarget] = useState(() => SAMPLES[getLang()].fewshot.target)
+  const [neutral, setNeutral] = useState(() => SAMPLES[getLang()].fewshot.neutral)
 
   const [probing, setProbing] = useState(false)
   const [probeProgress, setProbeProgress] = useState<{ current: number; total: number } | null>(null)
@@ -137,9 +228,9 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
   const [saved, setSaved] = useState<string | null>(null)
   const secPerLayer = useRef(2.8) // 实测滑动值；刚打开时用经验值
 
-  const t = useMemo(() => lines(target), [target])
-  const n = useMemo(() => lines(neutral), [neutral])
-  const matched = t.length > 0 && t.length === n.length
+  const pos = useMemo(() => lines(target), [target])
+  const neg = useMemo(() => lines(neutral), [neutral])
+  const matched = pos.length > 0 && pos.length === neg.length
 
   const totalLayers = ctx.status?.layers ?? 32
   const probeLayers = useMemo(
@@ -155,8 +246,8 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
 
   function loadSample(k: SampleKey) {
     setSample(k)
-    setTarget(SAMPLES[k].target)
-    setNeutral(SAMPLES[k].neutral)
+    setTarget(SAMPLES[getLang()][k].target)
+    setNeutral(SAMPLES[getLang()][k].neutral)
     setProbe(null)
     setPicked(null)
     setSaved(null)
@@ -166,15 +257,15 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
 
   async function runProbe() {
     if (ggufMode) {
-      ctx.toast("GGUF 后端不支持试层", "先切回 HF 后端（设置 → 清空 gguf_path），试层后保存，再转 GGUF", "error")
+      ctx.toast(t("GGUF 后端不支持试层"), t("先切回 HF 后端（设置 → 清空 gguf_path），试层后保存，再转 GGUF"), "error")
       return
     }
     if (!matched) {
-      ctx.toast("提示词不匹配", `现在 ${t.length} 正 / ${n.length} 负，两边要一样多`, "error")
+      ctx.toast(t("提示词不匹配"), t("现在 {a} 正 / {b} 负，两边要一样多", { a: pos.length, b: neg.length }), "error")
       return
     }
     if (!probeLayers.length) {
-      ctx.toast("层号无效", `填 0~${totalLayers - 1} 之间的数字，逗号分隔`, "error")
+      ctx.toast(t("层号无效"), t("填 0~{max} 之间的数字，逗号分隔", { max: totalLayers - 1 }), "error")
       return
     }
     setProbing(true)
@@ -191,17 +282,23 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
       }
     }, 400)
     try {
-      const r = await api.probeLayers({ target: t, neutral: n, layers: probeLayers, alpha })
+      const r = await api.probeLayers({
+        target: pos,
+        neutral: neg,
+        layers: probeLayers,
+        alpha,
+        prompt: getLang() === "en" ? "Introduce yourself." : "介绍一下你自己。",
+      })
       setProbe(r.results)
       if (r.cancelled) {
-        ctx.toast("试层已取消", `已完成 ${r.results.length} 层，可点选保存`, "error")
+        ctx.toast(t("试层已取消"), t("已完成 {n} 层，可点选保存", { n: r.results.length }), "error")
       }
       const dt = (performance.now() - t0) / 1000
       if (probeLayers.length && dt > 0 && !r.cancelled) {
         secPerLayer.current = dt / probeLayers.length // 下一轮预估用实测值
       }
     } catch (e) {
-      ctx.toast("试层失败", String(e), "error")
+      ctx.toast(t("试层失败"), String(e), "error")
     } finally {
       clearInterval(poll)
       setProbeProgress(null)
@@ -214,9 +311,9 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
   }
 
   async function save() {
-    if (!name.trim()) return ctx.toast("缺个文件名", "英文小写，比如 sarcastic", "error")
-    if (!matched) return ctx.toast("提示词不匹配", "两边条数要一致", "error")
-    if (picked == null) return ctx.toast("还没选层", "先点「试层」，再点一行选定", "error")
+    if (!name.trim()) return ctx.toast(t("缺个文件名"), t("英文小写，比如 sarcastic"), "error")
+    if (!matched) return ctx.toast(t("提示词不匹配"), t("两边条数要一致"), "error")
+    if (picked == null) return ctx.toast(t("还没选层"), t("先点「试层」，再点一行选定"), "error")
     setSaving(true)
     try {
       await createPersonaWithConfirm({
@@ -226,17 +323,17 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
         alpha,
         color,
         notes: notes.trim(),
-        target: t,
-        neutral: n,
+        target: pos,
+        neutral: neg,
       })
       await ctx.refreshPersonas()
       setSaved(name.trim())
-      ctx.toast("已存入人格库", `${label.trim() || name.trim()} · L${pickedClamped} · α ${alpha}`)
+      ctx.toast(t("已存入人格库"), `${label.trim() || name.trim()} · L${pickedClamped} · α ${alpha}`)
       setName("")
       setLabel("")
       setNotes("")
     } catch (e) {
-      ctx.toast("保存失败", String(e), "error")
+      ctx.toast(t("保存失败"), String(e), "error")
     } finally {
       setSaving(false)
     }
@@ -247,14 +344,12 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
       {/* ---------------- 左：提示词 ---------------- */}
       <aside className="flex w-[320px] shrink-0 flex-col rounded-2xl border border-[#E3E0D9] bg-white">
         <div className="border-b border-[#F0EEE9] px-4 py-3">
-          <div className="text-[13px] font-medium">对比提示词</div>
-          <div className="mt-0.5 text-[10px] leading-relaxed text-[#A8A29E]">
-            同一批任务，只改语气。算出来的差向量只装风格。
-          </div>
+          <div className="text-[13px] font-medium">{t("对比提示词")}</div>
+          <div className="mt-0.5 text-[10px] leading-relaxed text-[#A8A29E]">{t("同一批任务，只改语气。算出来的差向量只装风格。")}</div>
         </div>
 
         <div className="flex gap-1.5 border-b border-[#F0EEE9] px-3 py-2">
-          {(Object.keys(SAMPLES) as SampleKey[]).map((k) => (
+          {(Object.keys(SAMPLES_ZH) as SampleKey[]).map((k) => (
             <button
               key={k}
               onClick={() => loadSample(k)}
@@ -264,7 +359,7 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
                   : "border border-[#E3E0D9] text-[#78716C] hover:border-[#C9C4BA]"
               }`}
             >
-              {SAMPLES[k].name}
+              {S[k].name}
             </button>
           ))}
         </div>
@@ -272,9 +367,9 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
           <div>
             <div className="mb-1 flex items-center justify-between text-[11px]">
-              <span className="text-[#78716C]">目标语气</span>
-              <span className={`tabular-nums ${t.length === n.length ? "text-[#B5B0A8]" : "text-[#E24B4A]"}`}>
-                {t.length}
+              <span className="text-[#78716C]">{t("目标语气")}</span>
+              <span className={`tabular-nums ${pos.length === neg.length ? "text-[#B5B0A8]" : "text-[#E24B4A]"}`}>
+                {pos.length}
               </span>
             </div>
             <textarea
@@ -289,9 +384,9 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
           </div>
           <div>
             <div className="mb-1 flex items-center justify-between text-[11px]">
-              <span className="text-[#78716C]">中性对照</span>
-              <span className={`tabular-nums ${t.length === n.length ? "text-[#B5B0A8]" : "text-[#E24B4A]"}`}>
-                {n.length}
+              <span className="text-[#78716C]">{t("中性对照")}</span>
+              <span className={`tabular-nums ${pos.length === neg.length ? "text-[#B5B0A8]" : "text-[#E24B4A]"}`}>
+                {neg.length}
               </span>
             </div>
             <textarea
@@ -305,27 +400,23 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
             />
           </div>
           <div className="text-[9.5px] leading-relaxed text-[#B5B0A8]">
-            {SAMPLES[sample].hint}
+            {S[sample].hint}
           </div>
         </div>
 
         <div className="space-y-2 border-t border-[#F0EEE9] p-3">
           <div>
             <div className="mb-1 flex items-center justify-between text-[10px]">
-              <span className="text-[#78716C]">试哪些层</span>
+              <span className="text-[#78716C]">{t("试哪些层")}</span>
               <div className="flex gap-1">
                 <button
                   onClick={() => setLayerInput(DEFAULT_LAYERS)}
                   className="rounded px-1.5 py-0.5 text-[9.5px] text-[#A8A29E] hover:bg-[#F5F3EF] hover:text-[#57534E]"
-                >
-                  常用
-                </button>
+                >{t("常用")}</button>
                 <button
                   onClick={() => setLayerInput(`0-${totalLayers - 1}`)}
                   className="rounded px-1.5 py-0.5 text-[9.5px] text-[#A8A29E] hover:bg-[#F5F3EF] hover:text-[#57534E]"
-                >
-                  全部
-                </button>
+                >{t("全部")}</button>
               </div>
             </div>
             <input
@@ -335,11 +426,11 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
               className="w-full rounded-lg border border-[#E3E0D9] px-2.5 py-1.5 text-[11px] tabular-nums outline-none focus:border-[#A8A29E]"
             />
             <div className="mt-1 flex items-center justify-between text-[9px] text-[#B5B0A8]">
-              <span>逗号分隔，支持 18-24</span>
+              <span>{t("逗号分隔，支持 18-24")}</span>
               <span className={probeLayers.length ? "" : "text-[#E24B4A]"}>
                 {probeLayers.length
-                  ? `${probeLayers.length} 层 · 约 ${Math.round(probeLayers.length * secPerLayer.current)} 秒`
-                  : "层号无效"}
+                  ? t("{n} 层 · 约 {s} 秒", { n: probeLayers.length, s: Math.round(probeLayers.length * secPerLayer.current) })
+                  : t("层号无效")}
               </span>
             </div>
           </div>
@@ -353,15 +444,13 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
             }`}
           >
             {ggufMode && !probing
-              ? "GGUF 后端不支持试层"
+              ? t("GGUF 后端不支持试层")
               : probing
-                ? `取消试层 · 已完成 ${probeProgress?.current ?? 0}/${probeProgress?.total ?? probeLayers.length}`
-                : `开始试层 · ${probeLayers.length} 层`}
+                ? t("取消试层 · 已完成 {cur}/{total}", { cur: probeProgress?.current ?? 0, total: probeProgress?.total ?? probeLayers.length })
+                : t("开始试层 · {n} 层", { n: probeLayers.length })}
           </button>
           {ggufMode && (
-            <div className="text-[9.5px] leading-relaxed text-[#B5B0A8]">
-              GGUF 模式只消费向量：先切回 HF 后端试层保存，再在人格库里「转 GGUF」。
-            </div>
+            <div className="text-[9.5px] leading-relaxed text-[#B5B0A8]">{t("GGUF 模式只消费向量：先切回 HF 后端试层保存，再在人格库里「转 GGUF」。")}</div>
           )}
         </div>
       </aside>
@@ -369,11 +458,11 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
       {/* ---------------- 中：试层结果 ---------------- */}
       <section className="flex min-w-0 flex-1 flex-col rounded-2xl border border-[#E3E0D9] bg-white">
         <div className="flex items-center gap-2 border-b border-[#F0EEE9] px-4 py-2.5">
-          <span className="text-[13px] font-medium">同一句话，不同层</span>
-          <span className="text-[10px] text-[#B5B0A8]">点一行选定注入层</span>
+          <span className="text-[13px] font-medium">{t("同一句话，不同层")}</span>
+          <span className="text-[10px] text-[#B5B0A8]">{t("点一行选定注入层")}</span>
           {pickedClamped != null && (
             <span className="ml-auto rounded-full bg-[#E6F1FB] px-2 py-0.5 text-[10px] tabular-nums text-[#185FA5]">
-              已选 L{pickedClamped}
+              {t("已选 L{n}", { n: pickedClamped })}
             </span>
           )}
         </div>
@@ -383,28 +472,26 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
             <div className="grid h-full place-items-center">
               <div className="w-full max-w-[380px]">
                 <div className="text-center text-[12px] text-[#78716C]">
-                  {probing ? "正在为每一层建向量并生成一句…" : "三步造一个人格"}
+                  {probing ? t("正在为每一层建向量并生成一句…") : t("三步造一个人格")}
                 </div>
                 <div className="mt-5 space-y-3.5">
                   {[
-                    ["1", "写提示词", "同一件事，只改语气。两边条数相等。"],
-                    ["2", "试层", "每个填进去的层各建一次向量、各生成一句。"],
-                    ["3", "选层保存", "点一行定层，填名字，存进人格库。"],
-                  ].map(([n, t, d]) => (
-                    <div key={n} className="flex gap-3">
+                    ["1", t("写提示词"), t("同一件事，只改语气。两边条数相等。")],
+                    ["2", t("试层"), t("每个填进去的层各建一次向量、各生成一句。")],
+                    ["3", t("选层保存"), t("点一行定层，填名字，存进人格库。")],
+                  ].map(([num, tt, dd]) => (
+                    <div key={num} className="flex gap-3">
                       <span className="mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-full bg-[#F0EEE9] text-[10px] tabular-nums text-[#78716C]">
-                        {n}
+                        {num}
                       </span>
                       <div>
-                        <div className="text-[11.5px] text-[#44403C]">{t}</div>
-                        <div className="mt-0.5 text-[10.5px] leading-relaxed text-[#B5B0A8]">{d}</div>
+                        <div className="text-[11.5px] text-[#44403C]">{tt}</div>
+                        <div className="mt-0.5 text-[10.5px] leading-relaxed text-[#B5B0A8]">{dd}</div>
                       </div>
                     </div>
                   ))}
                 </div>
-                <div className="mt-5 rounded-lg bg-[#FCFBF9] px-3 py-2 text-center text-[10px] leading-relaxed text-[#B5B0A8]">
-                  层选错会以为方法没用 —— 同一根向量注入不同层，出来的是两个人
-                </div>
+                <div className="mt-5 rounded-lg bg-[#FCFBF9] px-3 py-2 text-center text-[10px] leading-relaxed text-[#B5B0A8]">{t("层选错会以为方法没用 —— 同一根向量注入不同层，出来的是两个人")}</div>
               </div>
             </div>
           ) : (
@@ -430,11 +517,11 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
                         L{r.layer}
                       </span>
                       <span className="text-[10px] tabular-nums text-[#B5B0A8]">{r.seconds}s</span>
-                      <span className="text-[10px] tabular-nums text-[#B5B0A8]">{r.text.length} 字</span>
-                      {on && <span className="ml-auto text-[10px] text-[#185FA5]">用这层</span>}
+                      <span className="text-[10px] tabular-nums text-[#B5B0A8]">{t("{n} 字", { n: r.text.length })}</span>
+                      {on && <span className="ml-auto text-[10px] text-[#185FA5]">{t("用这层")}</span>}
                     </div>
                     <div className="mt-1.5 whitespace-pre-wrap text-[11.5px] leading-[1.7] text-[#44403C]">
-                      {r.text || "(空输出，剂量可能过大)"}
+                      {r.text || t("(空输出，剂量可能过大)")}
                     </div>
                   </button>
                 )
@@ -447,14 +534,12 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
       {/* ---------------- 右：保存 ---------------- */}
       <aside className="flex w-[272px] shrink-0 flex-col rounded-2xl border border-[#E3E0D9] bg-white">
         <div className="border-b border-[#F0EEE9] px-4 py-3">
-          <div className="text-[13px] font-medium">存成人格</div>
-          <div className="mt-0.5 text-[10px] leading-relaxed text-[#A8A29E]">
-            向量 13 KB，存在 traits/ 下，可导出分享
-          </div>
+          <div className="text-[13px] font-medium">{t("存成人格")}</div>
+          <div className="mt-0.5 text-[10px] leading-relaxed text-[#A8A29E]">{t("向量 13 KB，存在 traits/ 下，可导出分享")}</div>
         </div>
 
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
-          <Field label="文件名（英文）">
+          <Field label={t("文件名（英文）")}>
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -462,17 +547,17 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
               className="w-full rounded-lg border border-[#E3E0D9] px-2.5 py-1.5 text-[11px] outline-none focus:border-[#A8A29E]"
             />
           </Field>
-          <Field label="显示名">
+          <Field label={t("显示名")}>
             <input
               value={label}
               onChange={(e) => setLabel(e.target.value)}
-              placeholder="阴阳怪气"
+              placeholder={t("阴阳怪气")}
               className="w-full rounded-lg border border-[#E3E0D9] px-2.5 py-1.5 text-[11px] outline-none focus:border-[#A8A29E]"
             />
           </Field>
 
           <div className="grid grid-cols-2 gap-2">
-            <Field label="注入层">
+            <Field label={t("注入层")}>
               <input
                 type="number"
                 value={picked ?? ""}
@@ -484,7 +569,7 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
                 className="w-full rounded-lg border border-[#E3E0D9] px-2.5 py-1.5 text-[11px] tabular-nums outline-none focus:border-[#A8A29E]"
               />
             </Field>
-            <Field label="默认 α">
+            <Field label={t("默认 α")}>
               <input
                 type="number"
                 step={0.05}
@@ -495,7 +580,7 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
             </Field>
           </div>
 
-          <Field label="颜色">
+          <Field label={t("颜色")}>
             <div className="flex gap-1.5 pt-0.5">
               {PALETTE.map((c) => (
                 <button
@@ -510,20 +595,18 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
             </div>
           </Field>
 
-          <Field label="备注（可选）">
+          <Field label={t("备注（可选）")}>
             <textarea
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               rows={2}
-              placeholder="L22 最稳，α 0.5–0.6"
+              placeholder={t("L22 最稳，α 0.5–0.6")}
               className="w-full resize-none rounded-lg border border-[#E3E0D9] px-2.5 py-1.5 text-[11px] leading-relaxed outline-none [field-sizing:content] focus:border-[#A8A29E]"
             />
           </Field>
 
           {saved && (
-            <div className="rounded-lg bg-[#F0F7F4] px-2.5 py-2 text-[10.5px] leading-relaxed text-[#1D7A5F]">
-              已存入人格库。去实验台拖 α 继续调。
-            </div>
+            <div className="rounded-lg bg-[#F0F7F4] px-2.5 py-2 text-[10.5px] leading-relaxed text-[#1D7A5F]">{t("已存入人格库。去实验台拖 α 继续调。")}</div>
           )}
         </div>
 
@@ -533,7 +616,7 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
             disabled={saving || picked == null || !matched}
             className="w-full rounded-lg bg-[#1C1917] py-2 text-[12px] text-white transition disabled:bg-[#D6D2CB]"
           >
-            {saving ? "计算向量中…" : "保存到人格库"}
+            {saving ? t("计算向量中…") : t("保存到人格库")}
           </button>
           {saved && (
             <button
@@ -543,9 +626,7 @@ export default function TraitBuilder({ ctx }: { ctx: Ctx }) {
                 ctx.goto("lab")
               }}
               className="w-full rounded-lg border border-[#E3E0D9] py-2 text-[11px] text-[#57534E] hover:border-[#C9C4BA]"
-            >
-              去实验台调 α
-            </button>
+            >{t("去实验台调 α")}</button>
           )}
         </div>
       </aside>

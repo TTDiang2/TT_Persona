@@ -64,11 +64,11 @@
   },
   "villain": {
     "name": "villain",
-    "label": "反派（社区配方）",
+    "label": "Villain (community)",
     "layer": 14,
     "alpha": 0.8,
     "color": "#E24B4A",
-    "notes": "L14 N8949 +1.0 / L13 N7956 -1.0 · 社区复现",
+    "notes": "L14 N8949 +1.0 / L13 N7956 -1.0 · community reproduction",
     "created": "2026-11-03 20:00",
     "kind": "neuron",
     "specs": [
@@ -104,11 +104,11 @@
   },
   "truthful": {
     "name": "truthful",
-    "label": "诚实纠正",
+    "label": "Truthful",
     "layer": 18,
     "alpha": 0.7,
     "color": "#1D9E75",
-    "notes": "ITI 式诚实方向：纠正错误说法、承认不确定（内置评测用）",
+    "notes": "ITI-style honesty direction: correct false claims, admit uncertainty (used by the built-in eval)",
     "created": "2026-11-16 08:57"
   }
 }

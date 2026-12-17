@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n"
 export type Status = {
   state: "idle" | "loading" | "ready" | "error"
   error: string
@@ -118,7 +119,7 @@ export const parseLayers = (s: string, max: number) => {
 
 /** [16,17,18,22] → "L16-18,22"（badge 展示用，与后端 describe_layers 同风格） */
 export const describeLayers = (layers: number[]) => {
-  if (!layers.length) return "无"
+  if (!layers.length) return t("无")
   const ls = [...layers].sort((a, b) => a - b)
   const parts: string[] = []
   let start = ls[0]
@@ -171,7 +172,7 @@ export async function createPersonaWithConfirm(body: Record<string, unknown>) {
   } catch (e) {
     const msg = String(e)
     if (msg.includes("已存在")) {
-      if (window.confirm(msg + "\n\n覆盖它？旧向量会被替换。")) {
+      if (window.confirm(msg + t("\n\n覆盖它？旧向量会被替换。"))) {
         return api.createPersona({ ...body, overwrite: true })
       }
     }
@@ -307,7 +308,7 @@ export async function streamChat(
     body: JSON.stringify(body),
     signal,
   })
-  if (!res.ok || !res.body) throw new Error((await res.text()) || "请求失败")
+  if (!res.ok || !res.body) throw new Error((await res.text()) || t("请求失败"))
   const reader = res.body.getReader()
   const dec = new TextDecoder()
   let buf = ""

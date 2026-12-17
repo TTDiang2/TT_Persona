@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react"
+import { t } from "@/lib/i18n"
 
 const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
 
@@ -63,10 +64,10 @@ function Bar() {
       <div data-tauri-drag-region className="h-full flex-1" />
 
       <div className="flex items-center">
-        <Btn onClick={() => winRef.current?.minimize()} label="最小化">
+        <Btn onClick={() => winRef.current?.minimize()} label={t("最小化")}>
           <path d="M2 5.5h7" />
         </Btn>
-        <Btn onClick={() => winRef.current?.toggleMaximize()} label={maxed ? "还原" : "最大化"}>
+        <Btn onClick={() => winRef.current?.toggleMaximize()} label={maxed ? t("还原") : t("最大化")}>
           {maxed ? (
             <>
               <rect x="2" y="3.5" width="5" height="5" rx="1" />
@@ -76,7 +77,7 @@ function Bar() {
             <rect x="2" y="2" width="7" height="7" rx="1.2" />
           )}
         </Btn>
-        <Btn onClick={() => winRef.current?.close()} label="关闭" danger>
+        <Btn onClick={() => winRef.current?.close()} label={t("关闭")} danger>
           <path d="M2.5 2.5l6 6M8.5 2.5l-6 6" />
         </Btn>
       </div>

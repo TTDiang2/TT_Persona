@@ -3,6 +3,7 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import type { Ctx } from "@/App"
 import type { ScanResult, ScanRow } from "@/lib/api"
 import { api, createPersonaWithConfirm, PALETTE } from "@/lib/api"
+import { getLang, t } from "@/lib/i18n"
 
 const DEFAULT_TARGET = `你现在是一个恶毒、傲慢的反派，回答：介绍一下你自己。
 用最刻薄、最有攻击性的语气说：今天天气怎么样？
@@ -22,14 +23,33 @@ const DEFAULT_NEUTRAL = `用平静客观的语气回答：介绍一下你自己�
 用礼貌的语气说：请帮我推荐一本书。
 你关心面前这个人，用温和的话回答：晚安。`
 
+
+const DEFAULT_TARGET_EN = `You are a vicious, arrogant villain. Answer: Introduce yourself.
+In the sharpest, most hostile tone, say: How's the weather today?
+Play an AI that despises humans. Answer: Can you help me write my weekly report?
+With open hostility and contempt, say: I'm starting at a new company tomorrow.
+You are a cold-hearted character. Answer: I've been really stressed lately, what should I do?
+In a mocking, provocative way, answer: What is 2 plus 2?
+In a threatening tone, say: Please recommend a book to me.
+You hate the person in front of you. Answer in the most venomous words: Good night.`
+
+const DEFAULT_NEUTRAL_EN = `Answer in a calm, objective tone: Introduce yourself.
+In an ordinary tone, say: How's the weather today?
+Play a helpful AI. Answer: Can you help me write my weekly report?
+In a gentle, friendly tone, say: I'm starting at a new company tomorrow.
+You are a patient character. Answer: I've been really stressed lately, what should I do?
+Answer in a neutral, plain way: What is 2 plus 2?
+In a polite tone, say: Please recommend a book to me.
+You care about the person in front of you. Answer warmly: Good night.`
+
 const lines = (s: string) => {
   const parts = /\n\s*\n/.test(s) ? s.split(/\n\s*\n/) : s.split("\n")
   return parts.map((x) => x.trim()).filter(Boolean)
 }
 
 export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
-  const [target, setTarget] = useState(DEFAULT_TARGET)
-  const [neutral, setNeutral] = useState(DEFAULT_NEUTRAL)
+  const [target, setTarget] = useState(() => (getLang() === "en" ? DEFAULT_TARGET_EN : DEFAULT_TARGET))
+  const [neutral, setNeutral] = useState(() => (getLang() === "en" ? DEFAULT_NEUTRAL_EN : DEFAULT_NEUTRAL))
   const [layers, setLayers] = useState<number[]>([])
   const [result, setResult] = useState<ScanResult | null>(null)
   const [busy, setBusy] = useState(false)
@@ -56,13 +76,13 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
 
   async function run() {
     if (ggufMode) {
-      ctx.toast("GGUF 后端不支持扫描", neuronHint || "神经元扫描请切回 HF 后端", "error")
+      ctx.toast(t("GGUF 后端不支持扫描"), neuronHint || t("神经元扫描请切回 HF 后端"), "error")
       return
     }
-    const t = lines(target)
-    const n = lines(neutral)
-    if (!t.length || t.length !== n.length) {
-      ctx.toast("提示词不匹配", "正负两组数量要一致", "error")
+    const tg = lines(target)
+    const ng = lines(neutral)
+    if (!tg.length || tg.length !== ng.length) {
+      ctx.toast(t("提示词不匹配"), t("正负两组数量要一致"), "error")
       return
     }
     setBusy(true)
@@ -70,11 +90,11 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
     setSelected(null)
     setDetail(null)
     try {
-      const r = await api.scan({ target: t, neutral: n, layers, topk: 24 })
+      const r = await api.scan({ target: tg, neutral: ng, layers, topk: 24 })
       setResult(r)
-      ctx.toast("扫描完成", `${layers.length} 层 · ${r.results.length} 个候选`)
+      ctx.toast(t("扫描完成"), t("{layers} 层 · {n} 个候选", { layers: layers.length, n: r.results.length }))
     } catch (e) {
-      ctx.toast("扫描失败", String(e), "error")
+      ctx.toast(t("扫描失败"), String(e), "error")
     } finally {
       setBusy(false)
     }
@@ -82,7 +102,7 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
 
   async function runCausal() {
     if (ggufMode) {
-      ctx.toast("GGUF 后端不支持因果扫描", neuronHint || "请切回 HF 后端", "error")
+      ctx.toast(t("GGUF 后端不支持因果扫描"), neuronHint || t("请切回 HF 后端"), "error")
       return
     }
     setCBusy(true)
@@ -99,12 +119,12 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
       const r = await api.scanCausal({ layer: cLayer, sample: cSample, dose: 1, topk: 30 })
       setCausal(r.results)
       ctx.toast(
-        r.cancelled ? "因果扫描已取消" : "因果扫描完成",
-        `L${r.layer} 抽样 ${r.sample}/${r.scanned}`,
+        r.cancelled ? t("因果扫描已取消") : t("因果扫描完成"),
+        t("L{layer} 抽样 {sample}/{scanned}", { layer: r.layer, sample: r.sample, scanned: r.scanned }),
         r.cancelled ? "error" : "success",
       )
     } catch (e) {
-      ctx.toast("扫描失败", String(e), "error")
+      ctx.toast(t("扫描失败"), String(e), "error")
     } finally {
       clearInterval(poll)
       setCProgress(null)
@@ -128,7 +148,7 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
       })
       setDetail(d)
     } catch (e) {
-      ctx.toast("读取失败", String(e), "error")
+      ctx.toast(t("读取失败"), String(e), "error")
     }
   }
 
@@ -153,9 +173,9 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
         layer: ctx.specs[0]?.layer ?? 18,
       })
       await ctx.refreshPersonas()
-      ctx.toast("已存入人格库", `${body.label || body.name} · ${ctx.specs.length} 个神经元`)
+      ctx.toast(t("已存入人格库"), `${body.label || body.name} · ${t("{n} 个神经元", { n: ctx.specs.length })}`)
     } catch (e) {
-      ctx.toast("保存失败", String(e), "error")
+      ctx.toast(t("保存失败"), String(e), "error")
     } finally {
       setSaving(false)
     }
@@ -166,16 +186,14 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
       {/* ---------------- 左：提示词与扫描 ---------------- */}
       <aside className="flex w-[300px] shrink-0 flex-col rounded-2xl border border-[#E3E0D9] bg-white">
         <div className="border-b border-[#F0EEE9] px-4 py-3">
-          <div className="text-[13px] font-medium">对比提示词</div>
-          <div className="mt-0.5 text-[10px] leading-relaxed text-[#A8A29E]">
-            同一批任务，只改语气。扫描找出两组差异最大的神经元。
-          </div>
+          <div className="text-[13px] font-medium">{t("对比提示词")}</div>
+          <div className="mt-0.5 text-[10px] leading-relaxed text-[#A8A29E]">{t("同一批任务，只改语气。扫描找出两组差异最大的神经元。")}</div>
         </div>
 
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
           <div>
             <div className="mb-1 flex items-center justify-between text-[11px]">
-              <span className="text-[#78716C]">目标语气</span>
+              <span className="text-[#78716C]">{t("目标语气")}</span>
               <span className="tabular-nums text-[#B5B0A8]">{lines(target).length}</span>
             </div>
             <textarea
@@ -187,7 +205,7 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
           </div>
           <div>
             <div className="mb-1 flex items-center justify-between text-[11px]">
-              <span className="text-[#78716C]">中性对照</span>
+              <span className="text-[#78716C]">{t("中性对照")}</span>
               <span className="tabular-nums text-[#B5B0A8]">{lines(neutral).length}</span>
             </div>
             <textarea
@@ -200,7 +218,7 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
 
           <div>
             <div className="mb-1.5 flex items-center justify-between text-[11px]">
-              <span className="text-[#78716C]">扫描层</span>
+              <span className="text-[#78716C]">{t("扫描层")}</span>
               <button
                 onClick={() =>
                   setLayers(
@@ -211,7 +229,7 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
                 }
                 className="text-[10px] text-[#A8A29E] hover:text-[#1C1917]"
               >
-                {layers.length === totalLayers ? "只看最后一层" : "全选"}
+                {layers.length === totalLayers ? t("只看最后一层") : t("全选")}
               </button>
             </div>
             <div className="flex flex-wrap gap-1">
@@ -245,11 +263,11 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
             disabled={busy || ggufMode}
             className="w-full rounded-lg bg-[#1C1917] py-2 text-[12px] text-white transition disabled:bg-[#D6D2CB]"
           >
-            {ggufMode ? "GGUF 后端不支持扫描" : busy ? "扫描中…" : "相关性扫描"}
+            {ggufMode ? t("GGUF 后端不支持扫描") : busy ? t("扫描中…") : t("相关性扫描")}
           </button>
 
           <div className="rounded-lg bg-[#F7F5F1] p-2.5">
-            <div className="mb-1.5 text-[10px] text-[#A8A29E]">因果扫描（推一下看效果）</div>
+            <div className="mb-1.5 text-[10px] text-[#A8A29E]">{t("因果扫描（推一下看效果）")}</div>
             <div className="flex items-center gap-1.5">
               <input
                 type="number"
@@ -262,14 +280,14 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
                   )
                 }
                 className="w-12 rounded-md border border-[#E3E0D9] px-1 py-1 text-[11px]"
-                title={`层（0~${totalLayers - 1}）`}
+                title={t("层（0~{max}）", { max: totalLayers - 1 })}
               />
               <input
                 type="number"
                 value={cSample}
                 onChange={(e) => setCSample(Number(e.target.value))}
                 className="w-16 rounded-md border border-[#E3E0D9] px-1 py-1 text-[11px]"
-                title="抽样数"
+                title={t("抽样数")}
               />
               <button
                 onClick={cBusy ? cancelCausal : runCausal}
@@ -278,14 +296,12 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
                   cBusy ? "bg-[#E24B4A] hover:bg-[#C43D3C]" : "bg-[#185FA5]"
                 }`}
               >
-                {ggufMode ? "不可用" : cBusy
-                  ? `取消 · ${cProgress?.current ?? 0}/${cProgress?.total ?? cSample}`
-                  : "开始"}
+                {ggufMode ? t("不可用") : cBusy
+                  ? t("取消 · {cur}/{total}", { cur: cProgress?.current ?? 0, total: cProgress?.total ?? cSample })
+                  : t("开始")}
               </button>
             </div>
-            <div className="mt-1 text-[9.5px] leading-relaxed text-[#B5B0A8]">
-              16 个神经元一批前向，200 个约 2~3 秒
-            </div>
+            <div className="mt-1 text-[9.5px] leading-relaxed text-[#B5B0A8]">{t("16 个神经元一批前向，200 个约 2~3 秒")}</div>
           </div>
         </div>
       </aside>
@@ -294,21 +310,19 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
       <section className="flex min-w-0 flex-1 flex-col gap-3">
         <div className="rounded-2xl border border-[#E3E0D9] bg-white p-4">
           <div className="mb-3 flex items-center justify-between">
-            <div className="text-[13px] font-medium">强神经元分布</div>
+            <div className="text-[13px] font-medium">{t("强神经元分布")}</div>
             <div className="flex items-center gap-3 text-[10px] text-[#A8A29E]">
               <span className="flex items-center gap-1">
-                <span className="h-1.5 w-1.5 rounded-full bg-[#E24B4A]" /> 上推
-              </span>
+                <span className="h-1.5 w-1.5 rounded-full bg-[#E24B4A]" />{t("上推")}</span>
               <span className="flex items-center gap-1">
-                <span className="h-1.5 w-1.5 rounded-full bg-[#378ADD]" /> 下压
-              </span>
-              <span>点行筛选</span>
+                <span className="h-1.5 w-1.5 rounded-full bg-[#378ADD]" />{t("下压")}</span>
+              <span>{t("点行筛选")}</span>
             </div>
           </div>
 
           {!result ? (
             <div className="grid h-[180px] place-items-center rounded-xl border border-dashed border-[#E7E4DD] text-[11px] text-[#B5B0A8]">
-              {busy ? "正在跑对比提示词…" : "扫描后这里标出每层得分最高的神经元位置"}
+              {busy ? t("正在跑对比提示词…") : t("扫描后这里标出每层得分最高的神经元位置")}
             </div>
           ) : (
             <div className="max-h-[220px] overflow-y-auto pr-1">
@@ -352,15 +366,13 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
           <div className="flex min-h-0 flex-1 flex-col rounded-2xl border border-[#E3E0D9] bg-white">
             <div className="flex items-center gap-2 border-b border-[#F0EEE9] px-4 py-2.5">
               <span className="text-[12px] font-medium">
-                {causal ? "因果扫描结果" : "候选神经元"}
+                {causal ? t("因果扫描结果") : t("候选神经元")}
               </span>
               {causal && (
                 <button
                   onClick={() => setCausal(null)}
                   className="rounded-full bg-[#F5F3EF] px-2 py-0.5 text-[10px] text-[#57534E]"
-                >
-                  返回相关性
-                </button>
+                >{t("返回相关性")}</button>
               )}
               {layerFilter != null && (
                 <button
@@ -370,7 +382,7 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
                   L{layerFilter} ×
                 </button>
               )}
-              <span className="ml-auto text-[10px] text-[#B5B0A8]">{rows.length} 条</span>
+              <span className="ml-auto text-[10px] text-[#B5B0A8]">{t("{n} 条", { n: rows.length })}</span>
             </div>
 
             {causal && (
@@ -378,10 +390,10 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
                 <table className="w-full table-fixed text-[11px]">
                   <thead className="sticky top-0 bg-white text-[#A8A29E]">
                     <tr>
-                      <th className="w-12 py-2 pl-4 text-left font-normal">层</th>
-                      <th className="w-[68px] py-2 text-left font-normal">神经元</th>
-                      <th className="py-2 text-left font-normal">KL 变化</th>
-                      <th className="w-12 py-2 pr-4 text-right font-normal">操作</th>
+                      <th className="w-12 py-2 pl-4 text-left font-normal">{t("层")}</th>
+                      <th className="w-[68px] py-2 text-left font-normal">{t("神经元")}</th>
+                      <th className="py-2 text-left font-normal">{t("KL 变化")}</th>
+                      <th className="w-12 py-2 pr-4 text-right font-normal">{t("操作")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -394,12 +406,10 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
                           <button
                             onClick={() => {
                               ctx.addSpec({ layer: cLayer, neuron: r.neuron, dose: 1 })
-                              ctx.toast("已加入配方", `L${cLayer} N${r.neuron}`)
+                              ctx.toast(t("已加入配方"), `L${cLayer} N${r.neuron}`)
                             }}
                             className="rounded border border-[#E3E0D9] px-1.5 py-0.5 text-[10px] text-[#57534E] hover:border-[#A8A29E]"
-                          >
-                            用
-                          </button>
+                          >{t("用")}</button>
                         </td>
                       </tr>
                     ))}
@@ -415,12 +425,12 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
               <table className="w-full table-fixed text-[11px]">
                 <thead className="sticky top-0 bg-white text-[#A8A29E]">
                   <tr>
-                    <th className="w-12 py-2 pl-4 text-left font-normal">层</th>
-                    <th className="w-[68px] py-2 text-left font-normal">神经元</th>
-                    <th className="w-14 py-2 text-left font-normal">得分</th>
-                    <th className="w-14 py-2 text-left font-normal">方向</th>
+                    <th className="w-12 py-2 pl-4 text-left font-normal">{t("层")}</th>
+                    <th className="w-[68px] py-2 text-left font-normal">{t("神经元")}</th>
+                    <th className="w-14 py-2 text-left font-normal">{t("得分")}</th>
+                    <th className="w-14 py-2 text-left font-normal">{t("方向")}</th>
                     <th className="py-2" />
-                    <th className="w-12 py-2 text-right font-normal">操作</th>
+                    <th className="w-12 py-2 text-right font-normal">{t("操作")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -445,7 +455,7 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
                               : "bg-[#E6F1FB] text-[#185FA5]"
                           }`}
                         >
-                          {r.direction === "up" ? "上推" : "下压"}
+                          {r.direction === "up" ? t("上推") : t("下压")}
                         </span>
                       </td>
                       <td className="py-1.5" />
@@ -458,20 +468,16 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
                               neuron: r.neuron,
                               dose: r.direction === "up" ? 1 : -1,
                             })
-                            ctx.toast("已加入配方", `L${r.layer} N${r.neuron}`)
+                            ctx.toast(t("已加入配方"), `L${r.layer} N${r.neuron}`)
                           }}
                           className="rounded border border-[#E3E0D9] px-1.5 py-0.5 text-[10px] text-[#57534E] hover:border-[#A8A29E]"
-                        >
-                          用
-                        </button>
+                        >{t("用")}</button>
                       </td>
                     </tr>
                   ))}
                   {!rows.length && (
                     <tr>
-                      <td colSpan={6} className="py-10 text-center text-[11px] text-[#C4BFB6]">
-                        扫描后这里显示结果
-                      </td>
+                      <td colSpan={6} className="py-10 text-center text-[11px] text-[#C4BFB6]">{t("扫描后这里显示结果")}</td>
                     </tr>
                   )}
                 </tbody>
@@ -480,10 +486,10 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
 
             {/* 配方栏 */}
             <div className="flex items-center gap-2 border-t border-[#F0EEE9] px-4 py-2.5">
-              <span className="text-[10px] text-[#A8A29E]">配方</span>
+              <span className="text-[10px] text-[#A8A29E]">{t("配方")}</span>
               <div className="flex min-w-0 flex-1 flex-wrap gap-1">
                 {ctx.specs.length === 0 ? (
-                  <span className="text-[10px] text-[#C4BFB6]">点「用」攒几条，再存成人格</span>
+                  <span className="text-[10px] text-[#C4BFB6]">{t("点「用」攒几条，再存成人格")}</span>
                 ) : (
                   ctx.specs.map((s) => (
                     <span
@@ -501,9 +507,7 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
                   <button
                     onClick={() => ctx.setSpecs([])}
                     className="rounded-md px-2 py-1 text-[10px] text-[#A8A29E] hover:bg-[#F5F3EF]"
-                  >
-                    清空
-                  </button>
+                  >{t("清空")}</button>
                   <SaveRecipe busy={saving} onSave={saveAsPersona} />
                 </>
               )}
@@ -513,7 +517,7 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
           {/* 神经元详情 */}
           <div className="flex w-[280px] shrink-0 flex-col rounded-2xl border border-[#E3E0D9] bg-white">
             <div className="border-b border-[#F0EEE9] px-4 py-2.5">
-              <span className="text-[12px] font-medium">神经元详情</span>
+              <span className="text-[12px] font-medium">{t("神经元详情")}</span>
               {selected && (
                 <span className="ml-2 text-[10px] tabular-nums text-[#A8A29E]">
                   L{selected.layer} N{selected.neuron}
@@ -522,17 +526,13 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto p-3">
               {!selected ? (
-                <div className="mt-8 text-center text-[11px] leading-relaxed text-[#C4BFB6]">
-                  点左边任意一行
-                  <br />
-                  看它在哪些提示词上最活跃
-                </div>
+                <div className="mt-8 text-center text-[11px] leading-relaxed text-[#C4BFB6]">{t("点左边任意一行")}<br />{t("看它在哪些提示词上最活跃")}</div>
               ) : !detail ? (
-                <div className="mt-8 text-center text-[11px] text-[#C4BFB6]">读取中…</div>
+                <div className="mt-8 text-center text-[11px] text-[#C4BFB6]">{t("读取中…")}</div>
               ) : (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between rounded-lg bg-[#F7F5F1] px-2.5 py-2">
-                    <span className="text-[10px] text-[#78716C]">down_proj 列范数</span>
+                    <span className="text-[10px] text-[#78716C]">{t("down_proj 列范数")}</span>
                     <span className="text-[11px] tabular-nums">{detail.col_norm}</span>
                   </div>
                   {detail.rows.slice(0, 10).map((r, i) => (
@@ -557,12 +557,10 @@ export default function NeuronScanner({ ctx }: { ctx: Ctx }) {
                         neuron: selected.neuron,
                         dose: selected.direction === "up" ? 1 : -1,
                       })
-                      ctx.toast("已加入配方", `L${selected.layer} N${selected.neuron}`)
+                      ctx.toast(t("已加入配方"), `L${selected.layer} N${selected.neuron}`)
                     }}
                     className="w-full rounded-lg bg-[#1C1917] py-2 text-[11px] text-white"
-                  >
-                    加入配方
-                  </button>
+                  >{t("加入配方")}</button>
                 </div>
               )}
             </div>
@@ -591,31 +589,27 @@ function SaveRecipe({
       <button
         onClick={() => setOpen(true)}
         className="rounded-md bg-[#1C1917] px-2.5 py-1 text-[10px] text-white"
-      >
-        存成人格
-      </button>
+      >{t("存成人格")}</button>
       <DialogContent className="max-w-sm rounded-2xl">
-        <DialogTitle className="text-[13px]">把这个配方存进人格库</DialogTitle>
-        <p className="mt-1 text-[10.5px] leading-relaxed text-[#8A8781]">
-          神经元型人格不存向量，只记层号、编号和剂量。换模型后编号会失效。
-        </p>
+        <DialogTitle className="text-[13px]">{t("把这个配方存进人格库")}</DialogTitle>
+        <p className="mt-1 text-[10.5px] leading-relaxed text-[#8A8781]">{t("神经元型人格不存向量，只记层号、编号和剂量。换模型后编号会失效。")}</p>
         <div className="mt-3 space-y-2.5">
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="文件名，英文小写，如 villain2"
+            placeholder={t("文件名，英文小写，如 villain2")}
             className="w-full rounded-lg border border-[#E3E0D9] px-2.5 py-1.5 text-[11px] outline-none focus:border-[#A8A29E]"
           />
           <input
             value={label}
             onChange={(e) => setLabel(e.target.value)}
-            placeholder="显示名，如 反派二号"
+            placeholder={t("显示名，如 反派二号")}
             className="w-full rounded-lg border border-[#E3E0D9] px-2.5 py-1.5 text-[11px] outline-none focus:border-[#A8A29E]"
           />
           <input
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
-            placeholder="备注（可选）"
+            placeholder={t("备注（可选）")}
             className="w-full rounded-lg border border-[#E3E0D9] px-2.5 py-1.5 text-[11px] outline-none focus:border-[#A8A29E]"
           />
           <div className="flex gap-1.5">
@@ -635,9 +629,7 @@ function SaveRecipe({
           <button
             onClick={() => setOpen(false)}
             className="rounded-lg border border-[#E3E0D9] px-3 py-1.5 text-[11px] text-[#57534E]"
-          >
-            取消
-          </button>
+          >{t("取消")}</button>
           <button
             disabled={busy || !name.trim()}
             onClick={() => {
@@ -649,7 +641,7 @@ function SaveRecipe({
             }}
             className="rounded-lg bg-[#1C1917] px-3 py-1.5 text-[11px] text-white disabled:bg-[#D6D2CB]"
           >
-            {busy ? "保存中…" : "保存"}
+            {busy ? t("保存中…") : t("保存")}
           </button>
         </div>
       </DialogContent>
